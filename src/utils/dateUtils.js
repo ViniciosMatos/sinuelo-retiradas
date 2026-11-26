@@ -7,11 +7,7 @@
  * Retorna a data de hoje no fuso local no formato 'YYYY-MM-DD'
  */
 export const getTodayBR = () => {
-  const hoje = new Date();
-  const ano = hoje.getFullYear();
-  const mes = String(hoje.getMonth() + 1).padStart(2, '0');
-  const dia = String(hoje.getDate()).padStart(2, '0');
-  return `${ano}-${mes}-${dia}`; // Formato YYYY-MM-DD local sem conversão UTC
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
 };
 
 /**
@@ -28,10 +24,7 @@ export const getLocalDateString = (dateInput = new Date()) => {
   }
   const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
   if (isNaN(d.getTime())) return '';
-  const ano = d.getFullYear();
-  const mes = String(d.getMonth() + 1).padStart(2, '0');
-  const dia = String(d.getDate()).padStart(2, '0');
-  return `${ano}-${mes}-${dia}`;
+  return d.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
 };
 
 /**

@@ -2,38 +2,178 @@ import { supabase } from '../supabase';
 import { db } from '../db/db';
 import { getTodayBR } from '../utils/dateUtils';
 
+export const COOLDOWN_BUSCA_MS = 180000; // 3 minutos
+export const CHAVE_ULTIMA_BUSCA = 'ultima_busca_os';
+export const CHAVE_HORA_SYNC = 'hora_ultima_sincronizacao';
+
 /**
- * Passo 1 - A) Baixa O.S. com status 'PENDENTE' do Supabase com Merge Inteligente no Dexie.js:
- * - Filtra estritamente pela data do dia atual (data_agendada = hoje em America/Sao_Paulo).
- * - Identifica O.S. locais pendentes de envio (sync_status === 'pendente', fotos/improdutivas locais).
+ * Faxina Automática de O.S. Antigas:
+ * - Executada na inicialização do app e no início de baixarCargaDoDia().
+ * - Remove do IndexedDB local tarefas onde data_agendada !== hoje E status_sincronizacao !== 'pendente'.
+ * - Remove registros filhos correspondentes na tabela local equipamentos (onde os_id pertence às ordens removidas).
+ * - Trava de Segurança: NUNCA apaga registros locais com status_sincronizacao === 'pendente', independentemente da data.
+ */
+export async function limparOrdensAntigas() {
+  try {
+    const hoje = getTodayBR();
+    const todasLocais = await db.ordens_servico.toArray();
+
+    // Filtra tarefas já sincronizadas de dias anteriores
+    // Trava de segurança: nunca apagar ordens pendentes de envio
+    const paraRemover = todasLocais.filter((os) => {
+      const isPendente =
+        os.status_sincronizacao === 'pendente' ||
+        os.sync_status === 'pendente';
+      if (isPendente) return false;
+
+      const dataOS = os.data_agendada || os.data || '';
+      return dataOS && dataOS !== hoje;
+    });
+
+    if (paraRemover.length === 0) {
+      return 0;
+    }
+
+    const idsParaRemover = paraRemover
+      .map((os) => os.id)
+      .filter((id) => id !== undefined && id !== null);
+
+    for (const osId of idsParaRemover) {
+      // Remove equipamentos locais vinculados à OS antiga
+      try {
+        await db.equipamentos.where('os_id').equals(osId).delete();
+        if (typeof osId === 'number') {
+          await db.equipamentos.where('os_id').equals(String(osId)).delete();
+        } else if (!isNaN(Number(osId))) {
+          await db.equipamentos.where('os_id').equals(Number(osId)).delete();
+        }
+      } catch (eqErr) {
+        console.warn(`Aviso ao remover equipamentos da OS ${osId}:`, eqErr);
+      }
+
+      // Remove a OS antiga do Dexie
+      try {
+        await db.ordens_servico.delete(osId);
+      } catch (osErr) {
+        console.warn(`Aviso ao remover OS ${osId} do Dexie:`, osErr);
+      }
+    }
+
+    console.log(`[Faxina] ${idsParaRemover.length} O.S. antigas sincronizadas removidas do cache local.`);
+    return idsParaRemover.length;
+  } catch (err) {
+    console.warn('Erro ao executar limparOrdensAntigas no Dexie:', err);
+    return 0;
+  }
+}
+
+/**
+ * Passo 1 - A) Baixa O.S. do Supabase com Merge Inteligente no Dexie.js:
+ * - Executa faxina no Dexie para manter o app zerado no início do dia.
+ * - Cooldown de 3 minutos (180.000 ms) via sessionStorage (ignorado quando force === true).
+ * - Filtra estritamente pelo técnico logado e pela data de hoje no Supabase:
+ *   .from('ordens_servico').select('*, equipamentos(*)').eq('tecnico_id', userId).eq('data_agendada', hoje)
+ * - Identifica O.S. locais pendentes de envio (status_sincronizacao === 'pendente').
  * - NUNCA sobrescreve nem apaga O.S. locais pendentes de sincronização.
  * - Adiciona novas O.S. não presentes no dispositivo.
  * - Atualiza apenas O.S. já totalmente sincronizadas.
  */
-export async function baixarCargaDoDia() {
+export async function baixarCargaDoDia(force = false) {
+  // 1. Faxina automática no início de cada busca
+  await limparOrdensAntigas();
+
   if (!navigator.onLine) {
-    throw new Error('Sem conexão com a internet para baixar tarefas.');
+    return { 
+      total: 0, 
+      ordens: [], 
+      novas: 0, 
+      atualizadas: 0, 
+      pendentesPreservadas: 0, 
+      semConexao: true 
+    };
+  }
+
+  // 2. Cooldown de 3 minutos para economia de bateria e dados (salvo em sessionStorage)
+  if (!force) {
+    const ultimaBuscaStr = sessionStorage.getItem(CHAVE_ULTIMA_BUSCA);
+    if (ultimaBuscaStr) {
+      const ultimaBusca = Number(ultimaBuscaStr);
+      const agora = Date.now();
+      if (!isNaN(ultimaBusca) && agora - ultimaBusca < COOLDOWN_BUSCA_MS) {
+        const segundosRestantes = Math.round((COOLDOWN_BUSCA_MS - (agora - ultimaBusca)) / 1000);
+        console.log(`[Cooldown] Busca de novas O.S. em cooldown (${segundosRestantes}s restantes).`);
+        return { 
+          total: 0, 
+          ordens: [], 
+          novas: 0, 
+          atualizadas: 0, 
+          pendentesPreservadas: 0, 
+          ignoradoPorCooldown: true 
+        };
+      }
+    }
   }
 
   const hoje = getTodayBR();
 
-  // 1. Busca ordens de serviço pendentes no Supabase da data de hoje, trazendo equipamentos relacionais
+  // 3. Identifica técnico autenticado (userId)
+  let userId = null;
+  try {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (user) {
+      userId = user.id;
+      try {
+        const { data: usuario } = await supabase
+          .from('usuarios')
+          .select('id')
+          .or(`id.eq.${user.id},email.eq.${user.email}`)
+          .maybeSingle();
+        if (usuario?.id) {
+          userId = usuario.id;
+        }
+      } catch (uErr) {
+        // mantém user.id se busca em usuarios falhar
+      }
+    }
+  } catch (authErr) {
+    console.warn('Aviso ao obter técnico autenticado no Supabase:', authErr);
+  }
+
+  if (!userId) {
+    console.warn('Nenhum técnico logado identificado para baixar carga.');
+    return { total: 0, ordens: [], novas: 0, atualizadas: 0, pendentesPreservadas: 0 };
+  }
+
+  // 4. Busca remota estrita: técnico logado + data de hoje
   const { data: ordens, error } = await supabase
     .from('ordens_servico')
     .select('*, equipamentos(*)')
-    .eq('status', 'PENDENTE')
+    .eq('tecnico_id', userId)
     .eq('data_agendada', hoje);
 
   if (error) {
-    console.error('Erro ao buscar ordens pendentes no Supabase:', error);
+    console.error('Erro ao buscar ordens no Supabase:', error);
     throw error;
+  }
+
+  // Registra timestamp da busca bem-sucedida para o cooldown e para o cabeçalho
+  try {
+    const agoraTs = Date.now();
+    sessionStorage.setItem(CHAVE_ULTIMA_BUSCA, String(agoraTs));
+    const horaFormatada = `Atualizado às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
+    sessionStorage.setItem(CHAVE_HORA_SYNC, horaFormatada);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('rota_sincronizada', { detail: { hora: horaFormatada } }));
+    }
+  } catch (storageErr) {
+    console.warn('Aviso ao registrar sessionStorage da busca:', storageErr);
   }
 
   if (!ordens || ordens.length === 0) {
     return { total: 0, ordens: [], novas: 0, atualizadas: 0, pendentesPreservadas: 0 };
   }
 
-  // 2. Deduplicação in-memory de ordens remotas
+  // 5. Deduplicação in-memory de ordens remotas
   const dadosUnicos = ordens.reduce((acc, os) => {
     if (!acc.some((item) => item.numero_os === os.numero_os)) {
       acc.push(os);
@@ -41,15 +181,12 @@ export async function baixarCargaDoDia() {
     return acc;
   }, []);
 
-  // 3. Lê o banco local Dexie para mapear tarefas e identificar pendências de envio
+  // 6. Lê o banco local Dexie para mapear tarefas e identificar pendências de envio
   const todasLocais = await db.ordens_servico.toArray();
 
   const pendentesEnvioIds = new Set();
   const mapaLocaisPorId = new Map();
   const mapaLocaisPorNum = new Map();
-
-  // IDs de OS antigas (data != hoje) já sincronizadas → serão removidas do Dexie
-  const idsParaRemover = [];
 
   for (const local of todasLocais) {
     const isPendenteEnvio =
@@ -66,12 +203,6 @@ export async function baixarCargaDoDia() {
       if (local.numero_os) {
         pendentesEnvioIds.add(String(local.numero_os));
       }
-    } else {
-      // OS de outro dia e já sincronizada → marcar para remoção
-      const dataLocal = local.data_agendada || '';
-      if (dataLocal && dataLocal !== hoje) {
-        idsParaRemover.push(local.id);
-      }
     }
 
     if (local.id !== undefined && local.id !== null) {
@@ -82,22 +213,7 @@ export async function baixarCargaDoDia() {
     }
   }
 
-  // Limpa OS antigas sincronizadas e seus equipamentos do Dexie
-  if (idsParaRemover.length > 0) {
-    for (const idRemover of idsParaRemover) {
-      try {
-        // Remove equipamentos vinculados
-        await db.equipamentos.where({ os_id: idRemover }).delete();
-        // Remove a OS
-        await db.ordens_servico.delete(idRemover);
-      } catch (delErr) {
-        console.warn(`Aviso ao limpar OS antiga ${idRemover} do Dexie:`, delErr);
-      }
-    }
-    console.log(`Limpeza: ${idsParaRemover.length} OS de dias anteriores removidas do cache local.`);
-  }
-
-  // 4. Merge inteligente: NUNCA sobrescreve O.S. pendente; adiciona novas; atualiza apenas sincronizadas
+  // 7. Merge inteligente: NUNCA sobrescreve O.S. pendente; adiciona novas; atualiza apenas sincronizadas
   let novas = 0;
   let atualizadas = 0;
   let pendentesPreservadas = 0;
@@ -140,9 +256,25 @@ export async function baixarCargaDoDia() {
     } catch (saveErr) {
       console.warn(`Erro ao sincronizar OS ${remota.numero_os} no Dexie:`, saveErr);
     }
+
+    // Sincroniza equipamentos embutidos da remota se houver
+    if (remota.equipamentos && Array.isArray(remota.equipamentos)) {
+      for (const eq of remota.equipamentos) {
+        try {
+          const localEq = await db.equipamentos.get(eq.id);
+          // Se já foi recolhido localmente, não sobrescreve
+          if (localEq && (localEq.foi_recolhido || localEq.recolhido)) {
+            continue;
+          }
+          await db.equipamentos.put(eq);
+        } catch (errEq) {
+          console.warn(`Erro ao salvar equipamento embutido ${eq.id} no Dexie:`, errEq);
+        }
+      }
+    }
   }
 
-  // 5. Busca equipamentos previstos associados às OS baixadas
+  // 8. Busca equipamentos previstos associados às OS baixadas caso não embutidos
   try {
     const osIds = dadosUnicos.map((o) => o.id).filter(Boolean);
     if (osIds.length > 0) {

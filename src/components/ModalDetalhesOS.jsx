@@ -83,9 +83,15 @@ export default function ModalDetalhesOS({ os, onClose }) {
     }
   };
 
-  // Fluxo de Improdutiva
+  // Observação do Técnico (usada na Conclusão e na Improdutiva)
   const [motivoImprodutiva, setMotivoImprodutiva] = useState('Cliente ausente');
-  const [obsTecnico, setObsTecnico] = useState('');
+  const [obsTecnico, setObsTecnico] = useState(() => os?.observacao_tecnico || '');
+
+  useEffect(() => {
+    if (os?.id) {
+      setObsTecnico(os?.observacao_tecnico || '');
+    }
+  }, [os?.id]);
 
   // Endereço e Google Maps (com encadeamento opcional seguro)
   const enderecoCompleto = `${os?.endereco || ''}${os?.bairro ? ` - ${os.bairro}` : ''}${os?.cidade ? `, ${os.cidade}` : ''}`;
@@ -468,7 +474,7 @@ export default function ModalDetalhesOS({ os, onClose }) {
           fotos_por_equipamento: null,
           equipamentos_nao_entregues: naoEntregues,
           motivo_improdutiva: 'Equipamento não localizado',
-          observacao_tecnico: 'Todos os equipamentos marcados como não entregues pelo cliente.',
+          observacao_tecnico: obsTecnico.trim() || 'Todos os equipamentos marcados como não entregues pelo cliente.',
           concluido_em: new Date().toISOString(),
         });
       } else {
@@ -482,6 +488,7 @@ export default function ModalDetalhesOS({ os, onClose }) {
           fotos_recolhimento: arrayFotosBlobs,
           fotos_por_equipamento: fotos,
           equipamentos_nao_entregues: naoEntregues,
+          observacao_tecnico: obsTecnico.trim() || null,
           concluido_em: new Date().toISOString(),
         });
       }
@@ -960,6 +967,21 @@ export default function ModalDetalhesOS({ os, onClose }) {
                   <Plus className="w-4 h-4" />
                   <span>Adicionar Aparelho Extra Recolhido</span>
                 </button>
+              </div>
+
+              {/* Campo Opcional: Observação do Técnico */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Observação do Técnico <span className="text-slate-400 font-normal">(opcional)</span>
+                </label>
+                <textarea
+                  rows="2"
+                  placeholder="Observação adicional sobre o recolhimento (opcional)..."
+                  value={obsTecnico}
+                  onChange={(e) => setObsTecnico(e.target.value)}
+                  disabled={salvando}
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-action-success placeholder:text-slate-400 resize-none"
+                />
               </div>
 
               {/* Botões de Ação do Formulário de Sucesso */}

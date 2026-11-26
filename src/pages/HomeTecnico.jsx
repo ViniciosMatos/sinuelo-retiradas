@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/db';
-import { sincronizarPendentes } from '../services/syncService';
+import { getTodayBR } from '../utils/dateUtils';
+import { sincronizarPendentes, baixarCargaDoDia, limparOrdensAntigas } from '../services/syncService';
 import Header from '../components/Header';
 import CardOS from '../components/CardOS';
 import ModalDetalhesOS from '../components/ModalDetalhesOS';
@@ -13,23 +14,33 @@ export default function HomeTecnico() {
     return sessionStorage.getItem('os_selecionada_id') || null;
   });
 
-  // Escutadores nativos de sincronização automática orientada a eventos (sem setInterval)
+  // Escutadores nativos de sincronização automática orientada a eventos (sem polling / sem setInterval)
   useEffect(() => {
+    // 1. Faxina automática no Dexie na montagem da tela
+    limparOrdensAntigas().catch((err) => console.warn('Erro faxina inicial:', err));
+
     const handleOnline = () => {
+      // Envio de pendências é imediato; busca de novas O.S. respeita cooldown de 3 min
       sincronizarPendentes().catch((err) => console.warn('Erro sync automático (online):', err));
+      baixarCargaDoDia(false).catch((err) => console.warn('Erro busca automática (online):', err));
     };
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
+        // Envio de pendências: imediato sem cooldown
         sincronizarPendentes().catch((err) => console.warn('Erro sync automático (visibility):', err));
+        // Busca de novas tarefas: só executa se > 3 min da última busca (economia de bateria/dados)
+        baixarCargaDoDia(false).catch((err) => console.warn('Erro busca automática (visibility):', err));
       }
     };
 
     window.addEventListener('online', handleOnline);
     document.addEventListener('visibilitychange', handleVisibility);
 
+    // Carga inicial no mount do componente (force = true ignora cooldown)
     if (navigator.onLine) {
-      sincronizarPendentes().catch((err) => console.warn('Erro sync automático (inicial):', err));
+      sincronizarPendentes().catch((err) => console.warn('Erro sync pendentes inicial:', err));
+      baixarCargaDoDia(true).catch((err) => console.warn('Erro busca carga inicial:', err));
     }
 
     return () => {
@@ -39,11 +50,18 @@ export default function HomeTecnico() {
   }, []);
 
   // Lê direto do Dexie (IndexedDB) ordenado por ordem_importacao.
-  // useLiveQuery é reativo ao banco local — não dispara fetch de rede
-  // e não possui listeners de focus/visibilitychange que recarreguem a lista
-  // ao retornar do app de câmera, Maps ou WhatsApp.
+  // Filtro estrito: exibe apenas O.S. de hoje OU locais pendentes de envio.
+  // Garante que ao abrir o dia sem rede tarefas antigas concluídas não apareçam.
   const ordens = useLiveQuery(async () => {
-    return await db.ordens_servico.orderBy('ordem_importacao').toArray();
+    const hoje = getTodayBR();
+    const todas = await db.ordens_servico.toArray();
+    todas.sort((a, b) => (a.ordem_importacao ?? Infinity) - (b.ordem_importacao ?? Infinity));
+    return todas.filter(
+      (os) =>
+        os.data_agendada === hoje ||
+        os.status_sincronizacao === 'pendente' ||
+        os.sync_status === 'pendente'
+    );
   }, []);
 
   // Mantém a OS selecionada sincronizada com o Dexie e persistente contra reciclagens de RAM
@@ -133,7 +151,7 @@ export default function HomeTecnico() {
               </p>
               <p className="text-xs text-slate-500 mt-1">
                 {abaAtiva === 'PENDENTES' 
-                  ? 'Use o botão "Baixar Tarefas" acima para sincronizar novas O.S. da nuvem.'
+                  ? 'Use o botão "Buscar novas" acima para atualizar sua rota.'
                   : 'Nenhuma ordem foi finalizada ainda hoje.'}
               </p>
             </div>

@@ -5,6 +5,7 @@ import HomeTecnico from './pages/HomeTecnico';
 import AdminDashboard from './pages/Admin/AdminDashboard';
 import Login from './pages/Login';
 import { Loader2 } from 'lucide-react';
+import { limparOrdensAntigas } from './services/syncService';
 
 export default function App() {
   const [session, setSession] = useState(null);
@@ -40,6 +41,9 @@ export default function App() {
 
   useEffect(() => {
     let montado = true;
+
+    // Executa faxina preventiva no IndexedDB na inicialização do app
+    limparOrdensAntigas().catch((err) => console.warn('Aviso faxina inicial no Dexie:', err));
 
     async function inicializar() {
       try {
