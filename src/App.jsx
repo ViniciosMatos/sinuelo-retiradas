@@ -23,13 +23,23 @@ export default function App() {
       // 1. Tenta consultar pela coluna email
       const { data, error } = await supabase
         .from('usuarios')
-        .select('role')
+        .select('role, ativo')
         .eq('email', userSession.user.email)
         .single();
 
-      if (!error && data?.role) {
-        setUserRole(data.role.toUpperCase());
-        return;
+      if (!error && data) {
+        if (data.ativo === false) {
+          console.warn('Usuário desativado tentando acessar:', userSession.user.email);
+          await supabase.auth.signOut();
+          setUserRole(null);
+          setSession(null);
+          return;
+        }
+
+        if (data.role) {
+          setUserRole(data.role.toUpperCase());
+          return;
+        }
       }
     } catch (err) {
       console.warn('Aviso ao consultar role de usuário no Supabase:', err);
@@ -115,7 +125,10 @@ export default function App() {
             {userRole === 'ADMIN' && (
               <>
                 <Route path="/admin" element={<AdminDashboard session={session} />} />
+                <Route path="/admin/tecnicos" element={<AdminDashboard session={session} paginaInicial="TECNICOS" />} />
+                <Route path="/admin/agenda" element={<AdminDashboard session={session} paginaInicial="AGENDA" />} />
                 <Route path="/admin/importar" element={<AdminDashboard session={session} paginaInicial="IMPORTAR" />} />
+                <Route path="/admin/exportar" element={<AdminDashboard session={session} paginaInicial="EXPORTAR" />} />
               </>
             )}
             <Route path="/login" element={<Navigate to="/" replace />} />

@@ -22,10 +22,28 @@ export default function Login() {
       });
 
       if (error) {
-        setErro(error.message || 'Credenciais inválidas. Verifique seu e-mail e senha.');
-      } else {
-        navigate('/', { replace: true });
+        if (error.message?.toLowerCase().includes('email not confirmed')) {
+          setErro('E-mail ainda não confirmado no Supabase. O administrador precisa confirmar o usuário ou desativar a confirmação de e-mail no painel do Supabase.');
+        } else {
+          setErro(error.message || 'Credenciais inválidas. Verifique seu e-mail e senha.');
+        }
+        return;
       }
+
+      // Valida se o usuário está ativo no banco
+      const { data: usuario } = await supabase
+        .from('usuarios')
+        .select('role, ativo')
+        .eq('email', email.trim())
+        .maybeSingle();
+
+      if (usuario && usuario.ativo === false) {
+        await supabase.auth.signOut();
+        setErro('Sua conta está desativada pelo administrador. Entre em contato para reativação.');
+        return;
+      }
+
+      navigate('/', { replace: true });
     } catch (err) {
       console.error('Erro de autenticação:', err);
       setErro('Falha de conexão. Tente novamente.');

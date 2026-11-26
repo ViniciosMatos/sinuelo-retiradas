@@ -188,7 +188,7 @@ function ModalEditarOS({ os, tecnicos, onClose, onSaved }) {
               <option value="">— Não atribuído —</option>
               {tecnicos.map((t) => (
                 <option key={t.id} value={t.id}>
-                  {t.nome || t.email}
+                  {t.nome || t.email}{t.ativo === false ? ' (Inativo)' : ''}
                 </option>
               ))}
             </select>
@@ -818,7 +818,7 @@ export default function AdminAgenda() {
     async function fetchTecnicos() {
       const { data } = await supabase
         .from("usuarios")
-        .select("id, nome, email")
+        .select("id, nome, email, ativo")
         .eq("role", "TECNICO")
         .order("nome");
       if (data) setTecnicos(data);
@@ -932,7 +932,7 @@ export default function AdminAgenda() {
             <option value="">Todos os Técnicos</option>
             {tecnicos.map((t) => (
               <option key={t.id} value={t.id}>
-                {t.nome || t.email}
+                {t.nome || t.email}{t.ativo === false ? ' (Inativo)' : ''}
               </option>
             ))}
           </select>

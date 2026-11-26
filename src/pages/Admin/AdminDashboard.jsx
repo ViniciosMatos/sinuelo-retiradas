@@ -3,6 +3,7 @@ import { supabase } from '../../supabase';
 import ImportarPlanilha from './ImportarPlanilha';
 import AdminAgenda from './AdminAgenda';
 import AdminExportar from './AdminExportar';
+import AdminTecnicos from './AdminTecnicos';
 import { 
   getTodayBR, 
   getCurrentMonthBR, 
@@ -97,7 +98,8 @@ export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL'
         const { count, error: erroTecnicos } = await supabase
           .from('usuarios')
           .select('id', { count: 'exact', head: true })
-          .eq('role', 'TECNICO');
+          .eq('role', 'TECNICO')
+          .eq('ativo', true);
         if (!erroTecnicos && count !== null) {
           countTecnicos = count;
         }
@@ -153,6 +155,7 @@ export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL'
   const navItems = [
     { id: 'PAINEL_GERAL', rotulo: 'Painel Geral', icone: LayoutDashboard },
     { id: 'AGENDA', rotulo: 'Agenda Geral', icone: CalendarDays },
+    { id: 'TECNICOS', rotulo: 'Técnicos', icone: Users },
     { id: 'IMPORTAR', rotulo: 'Importar Planilha', icone: FileSpreadsheet },
     { id: 'EXPORTAR', rotulo: 'Exportar Relatório', icone: FileDown },
   ];
@@ -658,6 +661,10 @@ export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL'
 
           {paginaAtiva === 'AGENDA' && (
             <AdminAgenda />
+          )}
+
+          {paginaAtiva === 'TECNICOS' && (
+            <AdminTecnicos />
           )}
 
           {paginaAtiva === 'IMPORTAR' && (
