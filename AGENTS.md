@@ -22,6 +22,13 @@ YAGNI: Não desenvolva funcionalidades que não foram solicitadas (ex: NÃO impl
 
 Tratamento de Erros: O técnico vai usar internet de rua instável. Todas as chamadas assíncronas fetch ou chamadas ao Supabase devem ser envolvidas em blocos try/catch robustos. Em caso de falha, não quebre a interface, apenas armazene no cache para tentativa posterior.
 
+Captura de Fotos Mobile (PWA / Câmera Nativa):
+- Nunca usar `display: none` (`className="hidden"`) em `<input type="file">`; usar `sr-only` ou input transparente sobre o botão.
+- Resetar `e.target.value = ''` no `onClick` (antes de abrir a câmera), nunca logo após ler `e.target.files[0]` no `onChange`.
+- Comprimir fotos antes de gravar no IndexedDB (evitar `File` bruto de câmera no Dexie e evitar `useWebWorker: true` em aparelhos de baixa RAM).
+- Nunca persistir URLs `blob:` (`previewUrl`) no Dexie; armazenar apenas `Blob` e gerar `URL.createObjectURL(blob)` ao montar/restaurar, revogando URLs substituídas.
+- Usar transações atômicas (`db.transaction('rw', ...)`) ao atualizar mapas de fotos por equipamento no Dexie e proteger rascunhos (`fotos_por_equipamento`) no merge de `baixarCargaDoDia()`.
+
 3. Plano de Execução (Passo a Passo de Desenvolvimento)
 
 Ao ser instruído para iniciar o projeto, siga RIGOROSAMENTE esta ordem:

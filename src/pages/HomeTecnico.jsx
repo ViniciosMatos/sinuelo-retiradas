@@ -88,6 +88,7 @@ export default function HomeTecnico() {
     try {
       if (osSelecionadaId) {
         sessionStorage.removeItem(`modal_aba_ativa_${osSelecionadaId}`);
+        sessionStorage.removeItem(`aparelhos_extras_${osSelecionadaId}`);
       }
       sessionStorage.removeItem('os_selecionada_id');
     } catch (e) {

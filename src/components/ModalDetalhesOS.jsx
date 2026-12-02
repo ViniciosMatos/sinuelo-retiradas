@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import imageCompression from 'browser-image-compression';
 import { db } from '../db/db';
 import { sincronizarPendentes } from '../services/syncService';
+import { comprimirFotoMAC } from '../utils/imageCompression';
 import { 
   X, 
   MapPin, 
@@ -57,9 +58,42 @@ export default function ModalDetalhesOS({ os, onClose }) {
   // 3. Equipamentos marcados individualmente como 'Não Entregue': { [equipKey]: true }
   const [naoEntregues, setNaoEntregues] = useState({});
 
-  const [comprimindoKey, setComprimindoKey] = useState(null);
+  const [comprimindoKeys, setComprimindoKeys] = useState({});
   const [salvando, setSalvando] = useState(false);
   const [equipamentosPrevistos, setEquipamentosPrevistos] = useState([]);
+  const urlsAtivasRef = useRef(new Set());
+
+  const registrarPreviewUrl = (url) => {
+    if (typeof url === 'string' && url.startsWith('blob:')) {
+      urlsAtivasRef.current.add(url);
+    }
+    return url;
+  };
+
+  const revogarPreviewUrl = (url) => {
+    if (typeof url === 'string' && url.startsWith('blob:')) {
+      urlsAtivasRef.current.delete(url);
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // URL já revogada anteriormente
+      }
+    }
+  };
+
+  useEffect(() => {
+    const urls = urlsAtivasRef.current;
+    return () => {
+      urls.forEach((url) => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // URL já revogada anteriormente
+        }
+      });
+      urls.clear();
+    };
+  }, []);
 
   // Aparelhos extras com persistência no sessionStorage para sobreviver à abertura da câmera mobile
   const [aparelhosExtras, setAparelhosExtras] = useState(() => {
@@ -119,12 +153,15 @@ export default function ModalDetalhesOS({ os, onClose }) {
             for (const [k, v] of Object.entries(osLocal.fotos_por_equipamento)) {
               if (v) {
                 const blob = v instanceof Blob ? v : (v?.file || v?.blob);
-                const pUrl = v?.previewUrl || (blob instanceof Blob ? URL.createObjectURL(blob) : null);
-                fotosRestauradas[k] = {
-                  file: blob || v,
-                  previewUrl: pUrl,
-                  equipamento_id: k
-                };
+                // Nunca reutilizar blob: URL persistida no Dexie; sempre recriar a partir do Blob
+                if (blob instanceof Blob) {
+                  const pUrl = registrarPreviewUrl(URL.createObjectURL(blob));
+                  fotosRestauradas[k] = {
+                    file: blob,
+                    previewUrl: pUrl,
+                    equipamento_id: k
+                  };
+                }
               }
             }
             setFotos(fotosRestauradas);
@@ -195,135 +232,141 @@ export default function ModalDetalhesOS({ os, onClose }) {
     return () => { ativo = false; };
   }, [os?.id, os?.numero_os]);
 
-  // Compressão assíncrona em background que não bloqueia a interface nem o preview
-  const comprimirEPersistirFoto = async (eqId, file, previewUrl) => {
+  // Comprime sem WebWorker (evita estouro de RAM em Android) e desconecta bytes da URI content://
+  const comprimirParaBlob = async (file) => {
+    let resultado;
     try {
-      setComprimindoKey(eqId);
-      const options = {
-        maxSizeMB: 0.2,
+      resultado = await imageCompression(file, {
+        maxSizeMB: 0.25,
         maxWidthOrHeight: 1024,
-        useWebWorker: true,
+        useWebWorker: false,
+      });
+    } catch (errLib) {
+      console.warn('Fallback para compressão Canvas nativa:', errLib);
+      try {
+        resultado = await comprimirFotoMAC(file);
+      } catch (errCanvas) {
+        console.warn('Falha na compressão Canvas (usando bytes do arquivo):', errCanvas);
+        resultado = file;
+      }
+    }
+
+    const buffer = await resultado.arrayBuffer();
+    return new Blob([buffer], { type: resultado.type || file.type || 'image/jpeg' });
+  };
+
+  // Atualização atômica de rascunho no Dexie (evita corrida entre capturas rápidas)
+  const atualizarRascunhoDexie = async (updater) => {
+    if (!os?.id) return;
+    await db.transaction('rw', db.ordens_servico, async () => {
+      const osLocal = await db.ordens_servico.get(os.id);
+      if (!osLocal) return;
+      const patch = updater(osLocal);
+      if (patch) {
+        await db.ordens_servico.update(os.id, patch);
+      }
+    });
+  };
+
+  // Captura de foto mobile resiliente: preview imediato, compressão sem WebWorker e gravação atômica de Blob
+  const handleCapturaFoto = async (eqId, e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const previewInicial = registrarPreviewUrl(URL.createObjectURL(file));
+
+    setFotos((prev) => {
+      if (prev[eqId]?.previewUrl) {
+        revogarPreviewUrl(prev[eqId].previewUrl);
+      }
+      return {
+        ...prev,
+        [eqId]: { file, previewUrl: previewInicial, equipamento_id: eqId },
       };
+    });
 
-      const compressedFile = await imageCompression(file, options);
+    setNaoEntregues((prev) => {
+      if (!prev[eqId]) return prev;
+      const copy = { ...prev };
+      delete copy[eqId];
+      return copy;
+    });
 
-      // Atualiza o estado com o arquivo comprimido mantendo o previewUrl intacto
+    setComprimindoKeys((prev) => ({ ...prev, [eqId]: true }));
+
+    try {
+      const blobComprimido = await comprimirParaBlob(file);
+      const previewComprimido = registrarPreviewUrl(URL.createObjectURL(blobComprimido));
+
       setFotos((prev) => {
-        if (!prev[eqId]) return prev;
+        if (!prev[eqId]) {
+          revogarPreviewUrl(previewComprimido);
+          return prev;
+        }
+        if (prev[eqId].previewUrl && prev[eqId].previewUrl !== previewComprimido) {
+          revogarPreviewUrl(prev[eqId].previewUrl);
+        }
         return {
           ...prev,
           [eqId]: {
-            file: compressedFile,
-            previewUrl: prev[eqId].previewUrl || previewUrl,
+            file: blobComprimido,
+            previewUrl: previewComprimido,
             equipamento_id: eqId,
           },
         };
       });
 
-      // Gravação local imediata no Dexie (offline-first & proteção contra RAM reciclada)
-      if (os?.id) {
-        const osLocal = await db.ordens_servico.get(os.id);
-        const fotosAtuais = osLocal?.fotos_por_equipamento || {};
-        await db.ordens_servico.update(os.id, {
-          fotos_por_equipamento: {
-            ...fotosAtuais,
-            [eqId]: compressedFile,
-          },
-        });
-      }
-    } catch (err) {
-      console.warn('Falha na compressão da foto (mantendo arquivo original):', err);
-    } finally {
-      setComprimindoKey(null);
-    }
-  };
+      await atualizarRascunhoDexie((osLocal) => {
+        const fotosAtuais = (osLocal.fotos_por_equipamento && typeof osLocal.fotos_por_equipamento === 'object')
+          ? { ...osLocal.fotos_por_equipamento }
+          : {};
+        fotosAtuais[eqId] = blobComprimido;
 
-  // 1. Fix do Preview de Foto na Primeira Captura com persistência imediata
-  const handleCapturaFoto = async (eqId, e) => {
-    const file = e.target.files?.[0];
-
-    // Resete o valor do input imediatamente para permitir novas capturas do mesmo arquivo sem travar
-    e.target.value = '';
-
-    // Se não houver arquivo, interrompa a execução sem alterar estados
-    if (!file) return;
-
-    // Crie a URL temporária de visualização antes de qualquer operação assíncrona
-    const previewUrl = URL.createObjectURL(file);
-
-    // Atualize o estado visual usando atualização funcional
-    setFotos((prev) => ({
-      ...prev,
-      [eqId]: { file, previewUrl, equipamento_id: eqId },
-    }));
-
-    // Remova a flag nao_entregue do equipamento caso ele estivesse marcado anteriormente nessa condição
-    let proximoNaoEntregues = null;
-    setNaoEntregues((prev) => {
-      if (!prev[eqId]) {
-        proximoNaoEntregues = prev;
-        return prev;
-      }
-      const copy = { ...prev };
-      delete copy[eqId];
-      proximoNaoEntregues = copy;
-      return copy;
-    });
-
-    // Gravação local imediata no Dexie do arquivo original (proteção instantânea contra descarte de RAM da câmera)
-    if (os?.id) {
-      try {
-        const osLocal = await db.ordens_servico.get(os.id);
-        const fotosAtuais = osLocal?.fotos_por_equipamento || {};
-        const updatePayload = {
-          fotos_por_equipamento: {
-            ...fotosAtuais,
-            [eqId]: file,
-          },
-        };
-        if (proximoNaoEntregues !== null) {
-          updatePayload.equipamentos_nao_entregues = proximoNaoEntregues;
+        const patch = { fotos_por_equipamento: fotosAtuais };
+        if (osLocal.equipamentos_nao_entregues?.[eqId]) {
+          const naoEnt = { ...osLocal.equipamentos_nao_entregues };
+          delete naoEnt[eqId];
+          patch.equipamentos_nao_entregues = naoEnt;
         }
-        await db.ordens_servico.update(os.id, updatePayload);
-      } catch (errDexie) {
-        console.warn('Erro ao salvar rascunho de foto inicial no Dexie:', errDexie);
-      }
+        return patch;
+      });
+    } catch (err) {
+      console.error('Erro ao processar/persistir foto no dispositivo:', err);
+      alert('Não foi possível salvar a foto localmente. Tente capturar novamente.');
+    } finally {
+      setComprimindoKeys((prev) => {
+        const next = { ...prev };
+        delete next[eqId];
+        return next;
+      });
     }
-
-    // Inicia compressão e persistência do arquivo otimizado em background
-    comprimirEPersistirFoto(eqId, file, previewUrl);
   };
 
   const handleRemoverFotoEquipamento = async (eqId) => {
     setFotos((prev) => {
       const copy = { ...prev };
       if (copy[eqId]?.previewUrl) {
-        try { URL.revokeObjectURL(copy[eqId].previewUrl); } catch (e) {}
+        revogarPreviewUrl(copy[eqId].previewUrl);
       }
       delete copy[eqId];
       return copy;
     });
 
-    if (os?.id) {
-      try {
-        const osLocal = await db.ordens_servico.get(os.id);
-        if (osLocal?.fotos_por_equipamento) {
-          const fotosAtualizadas = { ...osLocal.fotos_por_equipamento };
-          delete fotosAtualizadas[eqId];
-          await db.ordens_servico.update(os.id, {
-            fotos_por_equipamento: fotosAtualizadas,
-          });
-        }
-      } catch (err) {
-        console.warn('Erro ao remover foto do Dexie:', err);
-      }
+    try {
+      await atualizarRascunhoDexie((osLocal) => {
+        if (!osLocal.fotos_por_equipamento) return null;
+        const fotosAtualizadas = { ...osLocal.fotos_por_equipamento };
+        delete fotosAtualizadas[eqId];
+        return { fotos_por_equipamento: fotosAtualizadas };
+      });
+    } catch (err) {
+      console.warn('Erro ao remover foto do Dexie:', err);
     }
   };
 
-  // 3. Botão 'Não Entregue' Individual por MAC com persistência imediata no Dexie
+  // 3. Botão 'Não Entregue' Individual por MAC com persistência atômica no Dexie
   const handleToggleNaoEntregue = async (eqId) => {
     const novoStatusNaoEntregue = !naoEntregues[eqId];
-    let proximoNaoEntregues = {};
 
     setNaoEntregues((prev) => {
       const next = { ...prev };
@@ -332,39 +375,42 @@ export default function ModalDetalhesOS({ os, onClose }) {
       } else {
         delete next[eqId];
       }
-      proximoNaoEntregues = next;
       return next;
     });
 
-    // Se havia uma foto previamente associada em fotos[eq.id], remova a foto desse item do estado fotos
     if (novoStatusNaoEntregue) {
       setFotos((prev) => {
         if (!prev[eqId]) return prev;
         const copy = { ...prev };
         if (copy[eqId]?.previewUrl) {
-          try { URL.revokeObjectURL(copy[eqId].previewUrl); } catch (e) {}
+          revogarPreviewUrl(copy[eqId].previewUrl);
         }
         delete copy[eqId];
         return copy;
       });
     }
 
-    // Persiste imediatamente no Dexie para que a abertura da câmera não resete a seleção
-    if (os?.id) {
-      try {
-        const osLocal = await db.ordens_servico.get(os.id);
-        const updatePayload = {
-          equipamentos_nao_entregues: proximoNaoEntregues,
-        };
-        if (novoStatusNaoEntregue && osLocal?.fotos_por_equipamento?.[eqId]) {
+    try {
+      await atualizarRascunhoDexie((osLocal) => {
+        const naoEntAtual = (osLocal.equipamentos_nao_entregues && typeof osLocal.equipamentos_nao_entregues === 'object')
+          ? { ...osLocal.equipamentos_nao_entregues }
+          : {};
+        if (novoStatusNaoEntregue) {
+          naoEntAtual[eqId] = true;
+        } else {
+          delete naoEntAtual[eqId];
+        }
+
+        const patch = { equipamentos_nao_entregues: naoEntAtual };
+        if (novoStatusNaoEntregue && osLocal.fotos_por_equipamento?.[eqId]) {
           const fotosAtuais = { ...osLocal.fotos_por_equipamento };
           delete fotosAtuais[eqId];
-          updatePayload.fotos_por_equipamento = fotosAtuais;
+          patch.fotos_por_equipamento = fotosAtuais;
         }
-        await db.ordens_servico.update(os.id, updatePayload);
-      } catch (errDexie) {
-        console.warn('Erro ao persistir estado de não entregue no Dexie:', errDexie);
-      }
+        return patch;
+      });
+    } catch (errDexie) {
+      console.warn('Erro ao persistir estado de não entregue no Dexie:', errDexie);
     }
   };
 
@@ -415,7 +461,8 @@ export default function ModalDetalhesOS({ os, onClose }) {
   // defina requer_verificacao = true na Ordem de Serviço.
   const requerVerificacao = temNaoEntregue || (totalEquipamentos > 1 && totalFotosAnexadas < totalEquipamentos);
 
-  const podeConcluir = todosEquipamentosDefinidos && comprimindoKey === null && !salvando;
+  const isComprimindoAlgum = Object.values(comprimindoKeys).some(Boolean);
+  const podeConcluir = todosEquipamentosDefinidos && !isComprimindoAlgum && !salvando;
 
   // Encerramento Produtivo com salvamento local no Dexie e disparo imediato em background
   const handleSalvarConclusao = async (e) => {
@@ -440,24 +487,39 @@ export default function ModalDetalhesOS({ os, onClose }) {
         }
       }
 
-      // Persistência dos equipamentos extras no Dexie (Opção 1)
+      // Persistência dos equipamentos extras no Dexie (evita duplicidade se re-submetido)
       for (const extra of aparelhosExtras) {
         const k = extra.key;
         const temFoto = Boolean(fotos[k]?.previewUrl || fotos[k]?.file || fotos[k]?.blob);
         if (temFoto) {
-          await db.equipamentos.add({
-            os_id: os.id,
-            mac_esperado: 'EXTRA',
-            foi_recolhido: true,
-            is_extra: true,
-            temp_key: k,
-          });
+          const existente = await db.equipamentos
+            .where({ os_id: os.id })
+            .filter((item) => item.temp_key === k)
+            .first();
+          if (!existente) {
+            await db.equipamentos.add({
+              os_id: os.id,
+              mac_esperado: 'EXTRA',
+              foi_recolhido: true,
+              is_extra: true,
+              temp_key: k,
+            });
+          } else {
+            await db.equipamentos.update(existente.id, { foi_recolhido: true });
+          }
         }
       }
 
-      const arrayFotosBlobs = Object.values(fotos)
-        .map((item) => (item instanceof Blob ? item : (item?.file || item?.blob)))
-        .filter((f) => f instanceof Blob);
+      // Salvar apenas Blobs puros no Dexie (nunca persistir URLs blob: temporárias)
+      const fotosBlobsPorEquip = {};
+      for (const [k, item] of Object.entries(fotos)) {
+        const blob = item instanceof Blob ? item : (item?.file || item?.blob);
+        if (blob instanceof Blob) {
+          fotosBlobsPorEquip[k] = blob;
+        }
+      }
+
+      const arrayFotosBlobs = Object.values(fotosBlobsPorEquip);
 
       // Regra de Negócio: Se TODOS os equipamentos forem marcados como "não entregue" (nenhuma foto anexada),
       // a O.S. deve ser automaticamente encerrada como IMPRODUTIVA com o motivo equivalente.
@@ -486,7 +548,7 @@ export default function ModalDetalhesOS({ os, onClose }) {
           sincronizado: false,
           requer_verificacao: requerVerificacao,
           fotos_recolhimento: arrayFotosBlobs,
-          fotos_por_equipamento: fotos,
+          fotos_por_equipamento: fotosBlobsPorEquip,
           equipamentos_nao_entregues: naoEntregues,
           observacao_tecnico: obsTecnico.trim() || null,
           concluido_em: new Date().toISOString(),
@@ -570,7 +632,12 @@ export default function ModalDetalhesOS({ os, onClose }) {
   };
 
   const handleAbrirImprodutiva = () => {
-    setFotos({});
+    setFotos((prev) => {
+      Object.values(prev).forEach((item) => {
+        if (item?.previewUrl) revogarPreviewUrl(item.previewUrl);
+      });
+      return {};
+    });
     setNaoEntregues({});
     mudarAba('improdutiva');
   };
@@ -819,7 +886,7 @@ export default function ModalDetalhesOS({ os, onClose }) {
                   const mac = eq.mac_esperado || (isExtra ? `Aparelho Extra #${idx + 1}` : 'Aparelho');
                   const temFoto = Boolean(fotos[eqId]?.previewUrl || fotos[eqId]?.file);
                   const isNaoEntregue = Boolean(naoEntregues[eqId]);
-                  const isComprimindoEste = comprimindoKey === eqId;
+                  const isComprimindoEste = Boolean(comprimindoKeys[eqId]);
 
                   return (
                     <div
@@ -922,9 +989,12 @@ export default function ModalDetalhesOS({ os, onClose }) {
                               type="file"
                               accept="image/*"
                               capture="environment"
-                              disabled={salvando}
+                              disabled={salvando || isComprimindoEste}
+                              onClick={(e) => {
+                                e.target.value = '';
+                              }}
                               onChange={(e) => handleCapturaFoto(eqId, e)}
-                              className="hidden"
+                              className="sr-only"
                             />
                           </label>
                         </div>

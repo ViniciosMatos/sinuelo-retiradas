@@ -19,11 +19,16 @@ export async function limparOrdensAntigas() {
     const todasLocais = await db.ordens_servico.toArray();
 
     // Filtra tarefas já sincronizadas de dias anteriores
-    // Trava de segurança: nunca apagar ordens pendentes de envio
+    // Trava de segurança: nunca apagar ordens pendentes de envio ou com rascunhos locais
     const paraRemover = todasLocais.filter((os) => {
+      const temRascunhoFotos =
+        os.fotos_por_equipamento &&
+        typeof os.fotos_por_equipamento === 'object' &&
+        Object.keys(os.fotos_por_equipamento).length > 0;
       const isPendente =
         os.status_sincronizacao === 'pendente' ||
-        os.sync_status === 'pendente';
+        os.sync_status === 'pendente' ||
+        temRascunhoFotos;
       if (isPendente) return false;
 
       const dataOS = os.data_agendada || os.data || '';
@@ -189,12 +194,23 @@ export async function baixarCargaDoDia(force = false) {
   const mapaLocaisPorNum = new Map();
 
   for (const local of todasLocais) {
+    const temRascunhoFotos =
+      local.fotos_por_equipamento &&
+      typeof local.fotos_por_equipamento === 'object' &&
+      Object.keys(local.fotos_por_equipamento).length > 0;
+    const temRascunhoNaoEntregue =
+      local.equipamentos_nao_entregues &&
+      typeof local.equipamentos_nao_entregues === 'object' &&
+      Object.keys(local.equipamentos_nao_entregues).length > 0;
+
     const isPendenteEnvio =
       local.status_sincronizacao === 'pendente' ||
       local.sync_status === 'pendente' ||
       (local.status && local.status !== 'PENDENTE' && !local.sincronizado) ||
       ((local.fotos_recolhimento && local.fotos_recolhimento.length > 0) && !local.sincronizado) ||
-      (local.motivo_improdutiva && !local.sincronizado);
+      (local.motivo_improdutiva && !local.sincronizado) ||
+      temRascunhoFotos ||
+      temRascunhoNaoEntregue;
 
     if (isPendenteEnvio) {
       if (local.id !== undefined && local.id !== null) {
@@ -388,18 +404,24 @@ export async function sincronizarPendentes() {
             const blob = (item instanceof Blob) ? item : (item?.file || item?.blob);
 
             if (blob instanceof Blob) {
-              const ext = blob.type === 'image/png' ? 'png' : 'jpg';
+              const mimeMap = {
+                'image/png': 'png',
+                'image/webp': 'webp',
+                'image/jpeg': 'jpg',
+                'image/jpg': 'jpg',
+              };
+              const ext = mimeMap[blob.type] || 'jpg';
               const nome = `${tarefa.numero_os}_${eq.is_extra ? `extra_${Date.now()}` : eq.id}.${ext}`;
               const { error: upErr } = await supabase.storage
                 .from('fotos-os')
                 .upload(nome, blob, { contentType: blob.type || 'image/jpeg', upsert: true });
 
-              if (!upErr) {
-                const { data: urlData } = supabase.storage.from('fotos-os').getPublicUrl(nome);
-                fotoUrl = urlData?.publicUrl || null;
-              } else {
-                console.warn(`Falha upload foto equipamento ${eq.id}:`, upErr);
+              if (upErr) {
+                console.error(`Falha upload foto equipamento ${eq.id}:`, upErr);
+                throw upErr;
               }
+              const { data: urlData } = supabase.storage.from('fotos-os').getPublicUrl(nome);
+              fotoUrl = urlData?.publicUrl || null;
             } else if (typeof item === 'string' && item.startsWith('http')) {
               fotoUrl = item;
             }
@@ -438,7 +460,8 @@ export async function sincronizarPendentes() {
           }
         }
       } catch (eqSyncErr) {
-        console.warn('Aviso ao sincronizar equipamentos:', eqSyncErr);
+        console.warn('Erro ao sincronizar equipamentos/fotos (mantendo O.S. pendente para retentativa):', eqSyncErr);
+        throw eqSyncErr;
       }
 
       // 5. Atualiza registro no Dexie marcando status_sincronizacao = 'sincronizado'
