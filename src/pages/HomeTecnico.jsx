@@ -6,13 +6,40 @@ import { sincronizarPendentes, baixarCargaDoDia, limparOrdensAntigas } from '../
 import Header from '../components/Header';
 import CardOS from '../components/CardOS';
 import ModalDetalhesOS from '../components/ModalDetalhesOS';
-import { Database, CheckCircle2, Clock } from 'lucide-react';
+import { Database, CheckCircle2, Clock, Search, X } from 'lucide-react';
+
+const normalizarTexto = (texto) =>
+  String(texto || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
 
 export default function HomeTecnico() {
   const [abaAtiva, setAbaAtiva] = useState('PENDENTES'); // 'PENDENTES' | 'CONCLUIDAS'
+  const [busca, setBusca] = useState(() => {
+    try {
+      return sessionStorage.getItem('home_tecnico_busca') || '';
+    } catch {
+      return '';
+    }
+  });
   const [osSelecionadaId, setOsSelecionadaId] = useState(() => {
     return sessionStorage.getItem('os_selecionada_id') || null;
   });
+
+  const handleAlterarBusca = (valor) => {
+    setBusca(valor);
+    try {
+      if (valor) {
+        sessionStorage.setItem('home_tecnico_busca', valor);
+      } else {
+        sessionStorage.removeItem('home_tecnico_busca');
+      }
+    } catch {
+      // Ignora indisponibilidade de sessionStorage
+    }
+  };
 
   // Escutadores nativos de sincronização automática orientada a eventos (sem polling / sem setInterval)
   useEffect(() => {
@@ -97,11 +124,20 @@ export default function HomeTecnico() {
     setOsSelecionadaId(null);
   };
 
+  const termoNormalizado = normalizarTexto(busca);
+
+  // Mantém a ordenação padrão (ordem_importacao) vinda do Dexie antes e depois do filtro
   const ordensFiltradas = (ordens || []).filter((os) => {
-    if (abaAtiva === 'PENDENTES') {
-      return !os.status || os.status === 'PENDENTE';
-    }
-    return os.status === 'CONCLUIDA' || os.status === 'IMPRODUTIVA';
+    const bateAba =
+      abaAtiva === 'PENDENTES'
+        ? !os.status || os.status === 'PENDENTE'
+        : os.status === 'CONCLUIDA' || os.status === 'IMPRODUTIVA';
+
+    if (!bateAba) return false;
+    if (!termoNormalizado) return true;
+
+    const campos = [os.cliente_nome, os.endereco, os.bairro, os.cidade];
+    return campos.some((campo) => normalizarTexto(campo).includes(termoNormalizado));
   });
 
   return (
@@ -138,6 +174,29 @@ export default function HomeTecnico() {
           </button>
         </nav>
 
+        {/* Barra de Pesquisa Persistente */}
+        <div className="relative">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={busca}
+            onChange={(e) => handleAlterarBusca(e.target.value)}
+            placeholder="Buscar cliente, endereço, bairro ou cidade..."
+            aria-label="Pesquisar ordens de serviço por cliente, endereço, bairro ou cidade"
+            className="w-full min-h-[44px] pl-10 pr-11 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-medium text-slate-900 placeholder:text-slate-400 shadow-xs focus:outline-none focus:ring-2 focus:ring-brand focus:border-transparent transition-all"
+          />
+          {busca && (
+            <button
+              type="button"
+              onClick={() => handleAlterarBusca('')}
+              aria-label="Limpar pesquisa"
+              className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg active:scale-95 transition-all cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
         {/* Lista de Ordens de Serviço */}
         <main className="space-y-3">
           {ordens === undefined ? (
@@ -151,9 +210,11 @@ export default function HomeTecnico() {
                 Nenhuma ordem {abaAtiva.toLowerCase()} encontrada
               </p>
               <p className="text-xs text-slate-500 mt-1">
-                {abaAtiva === 'PENDENTES' 
-                  ? 'Use o botão "Buscar novas" acima para atualizar sua rota.'
-                  : 'Nenhuma ordem foi finalizada ainda hoje.'}
+                {termoNormalizado
+                  ? 'Nenhum resultado para a pesquisa atual.'
+                  : abaAtiva === 'PENDENTES' 
+                    ? 'Use o botão "Buscar novas" acima para atualizar sua rota.'
+                    : 'Nenhuma ordem foi finalizada ainda hoje.'}
               </p>
             </div>
           ) : (
