@@ -12,6 +12,7 @@ import {
   Clock, 
   AlertTriangle, 
   Camera, 
+  Image as ImageIcon,
   CheckCircle, 
   XCircle, 
   User, 
@@ -232,23 +233,29 @@ export default function ModalDetalhesOS({ os, onClose }) {
     return () => { ativo = false; };
   }, [os?.id, os?.numero_os]);
 
-  // Comprime sem WebWorker (evita estouro de RAM em Android) e desconecta bytes da URI content://
+  // Comprime via createImageBitmap subamostrado (baixa RAM) antes de fallback para browser-image-compression
   const comprimirParaBlob = async (file) => {
+    try {
+      const blob = await comprimirFotoMAC(file);
+      if (blob instanceof Blob) return blob;
+    } catch (errCanvas) {
+      console.warn('Fallback para browser-image-compression:', errCanvas);
+    }
+
     let resultado;
     try {
       resultado = await imageCompression(file, {
         maxSizeMB: 0.25,
-        maxWidthOrHeight: 1024,
+        maxWidthOrHeight: 800,
         useWebWorker: false,
       });
     } catch (errLib) {
-      console.warn('Fallback para compressão Canvas nativa:', errLib);
-      try {
-        resultado = await comprimirFotoMAC(file);
-      } catch (errCanvas) {
-        console.warn('Falha na compressão Canvas (usando bytes do arquivo):', errCanvas);
-        resultado = file;
-      }
+      console.warn('Falha na compressão secundária (desconectando bytes do arquivo):', errLib);
+      resultado = file;
+    }
+
+    if (resultado instanceof Blob && resultado !== file) {
+      return resultado;
     }
 
     const buffer = await resultado.arrayBuffer();
@@ -268,22 +275,10 @@ export default function ModalDetalhesOS({ os, onClose }) {
     });
   };
 
-  // Captura de foto mobile resiliente: preview imediato, compressão sem WebWorker e gravação atômica de Blob
+  // Captura de foto mobile resiliente: não renderiza arquivo bruto na RAM antes de comprimir
   const handleCapturaFoto = async (eqId, e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    const previewInicial = registrarPreviewUrl(URL.createObjectURL(file));
-
-    setFotos((prev) => {
-      if (prev[eqId]?.previewUrl) {
-        revogarPreviewUrl(prev[eqId].previewUrl);
-      }
-      return {
-        ...prev,
-        [eqId]: { file, previewUrl: previewInicial, equipamento_id: eqId },
-      };
-    });
 
     setNaoEntregues((prev) => {
       if (!prev[eqId]) return prev;
@@ -299,11 +294,7 @@ export default function ModalDetalhesOS({ os, onClose }) {
       const previewComprimido = registrarPreviewUrl(URL.createObjectURL(blobComprimido));
 
       setFotos((prev) => {
-        if (!prev[eqId]) {
-          revogarPreviewUrl(previewComprimido);
-          return prev;
-        }
-        if (prev[eqId].previewUrl && prev[eqId].previewUrl !== previewComprimido) {
+        if (prev[eqId]?.previewUrl && prev[eqId].previewUrl !== previewComprimido) {
           revogarPreviewUrl(prev[eqId].previewUrl);
         }
         return {
@@ -874,11 +865,16 @@ export default function ModalDetalhesOS({ os, onClose }) {
                 )}
               </div>
 
-              {/* Lista de Seleção de Equipamentos com Câmera Individual, Toggle Não Entregue e Preview Instantâneo */}
+              {/* Lista de Seleção de Equipamentos com Galeria, Câmera, Toggle Não Entregue e Preview */}
               <div className="space-y-3">
-                <span className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
-                  Itens da O.S. (Tire a foto ou marque Não Entregue):
-                </span>
+                <div className="space-y-1">
+                  <span className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Itens da O.S. (Anexe a foto ou marque Não Entregue):
+                  </span>
+                  <p className="text-[11px] text-slate-600 leading-snug">
+                    Celular com pouca RAM? Tire as fotos no app da câmera primeiro e anexe por <span className="font-semibold">Galeria</span>.
+                  </p>
+                </div>
 
                 {listaRecolhimento.map((eq, idx) => {
                   const eqId = eq.id !== undefined && eq.id !== null ? String(eq.id) : (eq.key || eq.mac_esperado || `eq-${idx}`);
@@ -926,78 +922,101 @@ export default function ModalDetalhesOS({ os, onClose }) {
                               )}
                             </div>
                             <span className={`text-[10px] font-semibold block ${
-                              temFoto 
-                                ? 'text-emerald-700' 
-                                : isNaoEntregue
-                                  ? 'text-amber-800'
-                                  : 'text-slate-500'
+                              isComprimindoEste
+                                ? 'text-blue-700'
+                                : temFoto 
+                                  ? 'text-emerald-700' 
+                                  : isNaoEntregue
+                                    ? 'text-amber-800'
+                                    : 'text-slate-500'
                             }`}>
-                              {temFoto 
-                                ? 'Foto anexada' 
-                                : isNaoEntregue
-                                  ? '⚠️ Não entregue pelo cliente'
-                                  : 'Pendente de definição'}
+                              {isComprimindoEste
+                                ? 'Comprimindo foto...'
+                                : temFoto 
+                                  ? 'Foto anexada' 
+                                  : isNaoEntregue
+                                    ? '⚠️ Não entregue pelo cliente'
+                                    : 'Pendente de definição'}
                             </span>
                           </div>
                         </div>
 
-                        {/* Duas Ações Claras: [Não Entregue] e [Tirar/Alterar Foto] */}
-                        <div className="flex items-center gap-1.5 flex-shrink-0">
-                          {isExtra && !salvando && (
-                            <button
-                              type="button"
-                              onClick={() => handleRemoverAparelhoExtra(eq.key || eqId)}
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition-colors cursor-pointer"
-                              title="Remover este equipamento extra"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
-
-                          {/* Botão [Não Entregue] com estilo toggle/badge */}
+                        {isExtra && !salvando && (
                           <button
                             type="button"
-                            onClick={() => handleToggleNaoEntregue(eqId)}
-                            disabled={salvando}
-                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 cursor-pointer ${
-                              isNaoEntregue
-                                ? 'bg-amber-500 text-white shadow-xs border border-amber-600'
-                                : 'bg-slate-100 text-slate-600 hover:bg-amber-100 hover:text-amber-900 border border-slate-200'
-                            }`}
+                            onClick={() => handleRemoverAparelhoExtra(eq.key || eqId)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition-colors cursor-pointer flex-shrink-0"
+                            title="Remover este equipamento extra"
                           >
-                            <span>Não Entregue</span>
+                            <Trash2 className="w-4 h-4" />
                           </button>
+                        )}
+                      </div>
 
-                          {/* Botão [Tirar Foto] / [Alterar Foto] */}
-                          <label className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer shadow-2xs ${
-                            temFoto
+                      {/* Ações Touch-Friendly: [Galeria] (baixa RAM), [Câmera] e [Não Entregue] */}
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        <label className={`flex-1 min-w-[96px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer shadow-2xs ${
+                          isComprimindoEste || salvando
+                            ? 'opacity-60 pointer-events-none bg-slate-200 text-slate-600'
+                            : temFoto
                               ? 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200 border border-emerald-300'
                               : 'bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95'
-                          }`}>
-                            {isComprimindoEste ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                <span>Processando...</span>
-                              </>
-                            ) : (
-                              <>
-                                <Camera className="w-3.5 h-3.5" />
-                                <span>{temFoto ? 'Alterar Foto' : 'Tirar Foto'}</span>
-                              </>
-                            )}
-                            <input
-                              type="file"
-                              accept="image/*"
-                              capture="environment"
-                              disabled={salvando || isComprimindoEste}
-                              onClick={(e) => {
-                                e.target.value = '';
-                              }}
-                              onChange={(e) => handleCapturaFoto(eqId, e)}
-                              className="sr-only"
-                            />
-                          </label>
-                        </div>
+                        }`}>
+                          {isComprimindoEste ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Processando...</span>
+                            </>
+                          ) : (
+                            <>
+                              <ImageIcon className="w-3.5 h-3.5" />
+                              <span>{temFoto ? 'Trocar Galeria' : 'Galeria'}</span>
+                            </>
+                          )}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            disabled={salvando || isComprimindoEste}
+                            onClick={(e) => {
+                              e.target.value = '';
+                            }}
+                            onChange={(e) => handleCapturaFoto(eqId, e)}
+                            className="sr-only"
+                          />
+                        </label>
+
+                        <label className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer shadow-2xs ${
+                          isComprimindoEste || salvando
+                            ? 'opacity-60 pointer-events-none bg-slate-200 text-slate-600'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-300 active:scale-95'
+                        }`}>
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>Câmera</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            disabled={salvando || isComprimindoEste}
+                            onClick={(e) => {
+                              e.target.value = '';
+                            }}
+                            onChange={(e) => handleCapturaFoto(eqId, e)}
+                            className="sr-only"
+                          />
+                        </label>
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleNaoEntregue(eqId)}
+                          disabled={salvando || isComprimindoEste}
+                          className={`px-2.5 py-2 rounded-lg text-xs font-bold transition-all flex items-center gap-1 cursor-pointer ${
+                            isNaoEntregue
+                              ? 'bg-amber-500 text-white shadow-xs border border-amber-600'
+                              : 'bg-slate-100 text-slate-600 hover:bg-amber-100 hover:text-amber-900 border border-slate-200'
+                          }`}
+                        >
+                          <span>Não Entregue</span>
+                        </button>
                       </div>
 
                       {/* 1. Preview Visual da Thumbnail instantânea com w-full h-40 */}
