@@ -4,6 +4,7 @@ import ImportarPlanilha from './ImportarPlanilha';
 import AdminAgenda from './AdminAgenda';
 import AdminExportar from './AdminExportar';
 import AdminTecnicos from './AdminTecnicos';
+import AdminFotos from './AdminFotos';
 import { 
   getTodayBR, 
   getCurrentMonthBR, 
@@ -31,7 +32,8 @@ import {
   Target,
   ArrowRight,
   Loader2,
-  Activity
+  Activity,
+  FolderOpen
 } from 'lucide-react';
 
 export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL' }) {
@@ -155,6 +157,7 @@ export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL'
   const navItems = [
     { id: 'PAINEL_GERAL', rotulo: 'Painel Geral', icone: LayoutDashboard },
     { id: 'AGENDA', rotulo: 'Agenda Geral', icone: CalendarDays },
+    { id: 'FOTOS', rotulo: 'Acervo de Fotos', icone: FolderOpen },
     { id: 'TECNICOS', rotulo: 'Técnicos', icone: Users },
     { id: 'IMPORTAR', rotulo: 'Importar Planilha', icone: FileSpreadsheet },
     { id: 'EXPORTAR', rotulo: 'Exportar Relatório', icone: FileDown },
@@ -661,6 +664,10 @@ export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL'
 
           {paginaAtiva === 'AGENDA' && (
             <AdminAgenda />
+          )}
+
+          {paginaAtiva === 'FOTOS' && (
+            <AdminFotos />
           )}
 
           {paginaAtiva === 'TECNICOS' && (
