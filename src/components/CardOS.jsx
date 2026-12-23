@@ -31,13 +31,20 @@ export default function CardOS({ os, onClick }) {
         status: 'PENDENTE',
         fotos_recolhimento: null,
         fotos_por_equipamento: null,
+        equipamentos_nao_entregues: null,
         requer_verificacao: null,
-        motivo_improdutiva: null,
         observacao_tecnico: null,
         concluido_em: null,
         sincronizado: false,
         status_sincronizacao: null,
       });
+
+      // Remove registro local ainda não sincronizado de historico_improdutivas
+      await db.historico_improdutivas
+        .where('os_id')
+        .equals(os.id)
+        .filter((h) => h.sincronizado === false)
+        .delete();
 
       // Reverte status de equipamentos previstos
       const os_id = os.id;

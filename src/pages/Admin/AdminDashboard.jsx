@@ -94,7 +94,29 @@ export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL'
 
       if (erroMes) throw erroMes;
 
-      // 3. Contagem de Técnicos Ativos
+      // 3. Busca Histórico de Improdutivas (Diário e Mensal pela data_visita)
+      let improdutivasHistDia = null;
+      let improdutivasHistMes = null;
+      try {
+        const [{ count: countHistDia, error: errHistDia }, { count: countHistMes, error: errHistMes }] =
+          await Promise.all([
+            supabase
+              .from('historico_improdutivas')
+              .select('id', { count: 'exact', head: true })
+              .eq('data_visita', dataSelecionada),
+            supabase
+              .from('historico_improdutivas')
+              .select('id', { count: 'exact', head: true })
+              .gte('data_visita', primeiroDia)
+              .lte('data_visita', ultimoDia),
+          ]);
+        if (!errHistDia && countHistDia !== null) improdutivasHistDia = countHistDia;
+        if (!errHistMes && countHistMes !== null) improdutivasHistMes = countHistMes;
+      } catch (histErr) {
+        console.warn('Aviso ao consultar historico_improdutivas:', histErr);
+      }
+
+      // 4. Contagem de Técnicos Ativos
       let countTecnicos = 0;
       try {
         const { count, error: erroTecnicos } = await supabase
@@ -114,7 +136,10 @@ export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL'
       const totalDia = listaDia.length;
       const produtivasDia = listaDia.filter((o) => o.status === 'CONCLUIDA').length;
       const pendentesDia = listaDia.filter((o) => !o.status || o.status === 'PENDENTE').length;
-      const improdutivasDia = listaDia.filter((o) => o.status === 'IMPRODUTIVA').length;
+      const improdutivasDia =
+        improdutivasHistDia !== null
+          ? improdutivasHistDia
+          : listaDia.filter((o) => o.status === 'IMPRODUTIVA').length;
       const taxaDia = totalDia > 0 ? ((produtivasDia / totalDia) * 100).toFixed(1) : '0.0';
 
       // Cálculos do Mês
@@ -122,7 +147,10 @@ export default function AdminDashboard({ session, paginaInicial = 'PAINEL_GERAL'
       const totalMes = listaMes.length;
       const produtivasMes = listaMes.filter((o) => o.status === 'CONCLUIDA').length;
       const pendentesMes = listaMes.filter((o) => !o.status || o.status === 'PENDENTE').length;
-      const improdutivasMes = listaMes.filter((o) => o.status === 'IMPRODUTIVA').length;
+      const improdutivasMes =
+        improdutivasHistMes !== null
+          ? improdutivasHistMes
+          : listaMes.filter((o) => o.status === 'IMPRODUTIVA').length;
       const taxaMes = totalMes > 0 ? ((produtivasMes / totalMes) * 100).toFixed(1) : '0.0';
 
       setMetricas({

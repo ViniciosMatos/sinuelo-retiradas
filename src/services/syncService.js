@@ -44,16 +44,19 @@ export async function limparOrdensAntigas() {
       .filter((id) => id !== undefined && id !== null);
 
     for (const osId of idsParaRemover) {
-      // Remove equipamentos locais vinculados à OS antiga
+      // Remove equipamentos e histórico local vinculados à OS antiga
       try {
         await db.equipamentos.where('os_id').equals(osId).delete();
+        await db.historico_improdutivas.where('os_id').equals(osId).delete();
         if (typeof osId === 'number') {
           await db.equipamentos.where('os_id').equals(String(osId)).delete();
+          await db.historico_improdutivas.where('os_id').equals(String(osId)).delete();
         } else if (!isNaN(Number(osId))) {
           await db.equipamentos.where('os_id').equals(Number(osId)).delete();
+          await db.historico_improdutivas.where('os_id').equals(Number(osId)).delete();
         }
       } catch (eqErr) {
-        console.warn(`Aviso ao remover equipamentos da OS ${osId}:`, eqErr);
+        console.warn(`Aviso ao remover equipamentos/histórico da OS ${osId}:`, eqErr);
       }
 
       // Remove a OS antiga do Dexie
@@ -152,7 +155,7 @@ export async function baixarCargaDoDia(force = false) {
   // 4. Busca remota estrita: técnico logado + data de hoje
   const { data: ordens, error } = await supabase
     .from('ordens_servico')
-    .select('*, equipamentos(*)')
+    .select('*, equipamentos(*), historico_improdutivas(*)')
     .eq('tecnico_id', userId)
     .eq('data_agendada', hoje);
 
@@ -199,6 +202,7 @@ export async function baixarCargaDoDia(force = false) {
       typeof local.fotos_por_equipamento === 'object' &&
       Object.keys(local.fotos_por_equipamento).length > 0;
     const temRascunhoNaoEntregue =
+      !local.sincronizado &&
       local.equipamentos_nao_entregues &&
       typeof local.equipamentos_nao_entregues === 'object' &&
       Object.keys(local.equipamentos_nao_entregues).length > 0;
@@ -208,7 +212,6 @@ export async function baixarCargaDoDia(force = false) {
       local.sync_status === 'pendente' ||
       (local.status && local.status !== 'PENDENTE' && !local.sincronizado) ||
       ((local.fotos_recolhimento && local.fotos_recolhimento.length > 0) && !local.sincronizado) ||
-      (local.motivo_improdutiva && !local.sincronizado) ||
       temRascunhoFotos ||
       temRascunhoNaoEntregue;
 
@@ -249,20 +252,34 @@ export async function baixarCargaDoDia(force = false) {
       (remota.id && mapaLocaisPorId.get(String(remota.id))) ||
       (remota.numero_os && mapaLocaisPorNum.get(String(remota.numero_os)));
 
+    const { historico_improdutivas: histRemoto, ...remotaLimpa } = remota;
+
     try {
       if (!localExistente) {
         // Nova O.S. vinda do Supabase ainda não presente no dispositivo
         await db.ordens_servico.put({
-          ...remota,
+          ...remotaLimpa,
           sync_status: 'synced',
           status_sincronizacao: 'synced',
         });
         novas++;
       } else {
         // O.S. já existente e totalmente sincronizada: atualiza dados mantendo a PK local
+        // Se foi reagendada no servidor (status === 'PENDENTE'), limpa flags locais antigas
+        const resetReagendada =
+          remotaLimpa.status === 'PENDENTE'
+            ? {
+                equipamentos_nao_entregues: null,
+                fotos_por_equipamento: null,
+                fotos_recolhimento: null,
+                sincronizado: false,
+              }
+            : {};
+
         await db.ordens_servico.put({
           ...localExistente,
-          ...remota,
+          ...remotaLimpa,
+          ...resetReagendada,
           id: localExistente.id, // preserva ID local caso numérico no Dexie
           sync_status: 'synced',
           status_sincronizacao: 'synced',
@@ -271,6 +288,33 @@ export async function baixarCargaDoDia(force = false) {
       }
     } catch (saveErr) {
       console.warn(`Erro ao sincronizar OS ${remota.numero_os} no Dexie:`, saveErr);
+    }
+
+    // Sincroniza histórico de improdutivas vindo do Supabase (1:N) sem apagar registros locais não sincronizados
+    if (Array.isArray(histRemoto)) {
+      try {
+        await db.historico_improdutivas
+          .where('os_id')
+          .equals(remota.id)
+          .filter((h) => h.sincronizado !== false)
+          .delete();
+
+        if (histRemoto.length > 0) {
+          const itensHist = histRemoto.map((h) => ({
+            remote_id: h.id,
+            os_id: h.os_id || remota.id,
+            data_visita: h.data_visita,
+            motivo: h.motivo,
+            observacao_tecnico: h.observacao_tecnico || null,
+            tecnico_id: h.tecnico_id || null,
+            registrado_em: h.registrado_em,
+            sincronizado: true,
+          }));
+          await db.historico_improdutivas.bulkAdd(itensHist);
+        }
+      } catch (histErr) {
+        console.warn(`Aviso ao sincronizar histórico improdutivo da OS ${remota.numero_os}:`, histErr);
+      }
     }
 
     // Sincroniza equipamentos embutidos da remota se houver
@@ -362,13 +406,12 @@ export async function sincronizarPendentes() {
     let sincronizadasComSucesso = 0;
 
     for (const tarefa of tarefasPendentesSync) {
-      // 2. Monta objeto de atualização — apenas colunas reais no banco (sem fotos_recolhimento)
+      // 2. Monta objeto de atualização — apenas colunas reais em ordens_servico
       const payload = {
         status: tarefa.status,
         observacao_tecnico: tarefa.observacao_tecnico || null,
-        motivo_improdutiva: tarefa.motivo_improdutiva || null,
         requer_verificacao: Boolean(tarefa.requer_verificacao),
-        concluido_em: tarefa.status !== 'PENDENTE' ? new Date().toISOString() : null,
+        concluido_em: tarefa.status !== 'PENDENTE' ? (tarefa.concluido_em || new Date().toISOString()) : null,
       };
 
       // 3. Update na tabela ordens_servico do Supabase
@@ -464,12 +507,44 @@ export async function sincronizarPendentes() {
         throw eqSyncErr;
       }
 
+      // Insere histórico de improdutiva no Supabase a partir da tabela local historico_improdutivas
+      if (tarefa.status === 'IMPRODUTIVA') {
+        const histLocaisPendentes = await db.historico_improdutivas
+          .where('os_id')
+          .equals(tarefa.id)
+          .filter((h) => h.sincronizado === false)
+          .toArray();
+
+        if (histLocaisPendentes.length > 0) {
+          for (const h of histLocaisPendentes) {
+            const { error: histInsErr } = await supabase
+              .from('historico_improdutivas')
+              .insert([{
+                os_id: tarefa.id,
+                data_visita: h.data_visita || tarefa.data_agendada || getTodayBR(),
+                motivo: h.motivo || 'Não informado',
+                observacao_tecnico: h.observacao_tecnico || tarefa.observacao_tecnico || null,
+                tecnico_id: h.tecnico_id || tarefa.tecnico_id || null,
+                registrado_em: h.registrado_em || payload.concluido_em || new Date().toISOString(),
+              }]);
+
+            if (histInsErr) {
+              console.error(`Erro ao inserir historico_improdutivas da OS ${tarefa.numero_os}:`, histInsErr);
+              throw histInsErr;
+            }
+
+            await db.historico_improdutivas.update(h.id, { sincronizado: true });
+          }
+        }
+      }
+
       // 5. Atualiza registro no Dexie marcando status_sincronizacao = 'sincronizado'
       await db.ordens_servico.update(tarefa.id, {
         status_sincronizacao: 'sincronizado',
         sync_status: 'synced',
         sincronizado: true,
         fotos_por_equipamento: null,
+        equipamentos_nao_entregues: null,
       });
 
       sincronizadasComSucesso++;

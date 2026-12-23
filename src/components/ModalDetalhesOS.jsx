@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import imageCompression from 'browser-image-compression';
 import { db } from '../db/db';
+import { getTodayBR, formatDateBR } from '../utils/dateUtils';
 import { sincronizarPendentes } from '../services/syncService';
 import { comprimirFotoMAC } from '../utils/imageCompression';
 import { 
@@ -121,6 +123,12 @@ export default function ModalDetalhesOS({ os, onClose }) {
   // Observação do Técnico (usada na Conclusão e na Improdutiva)
   const [motivoImprodutiva, setMotivoImprodutiva] = useState('Cliente ausente');
   const [obsTecnico, setObsTecnico] = useState(() => os?.observacao_tecnico || '');
+
+  const historicoImprodutivas = useLiveQuery(
+    () => (os?.id ? db.historico_improdutivas.where('os_id').equals(os.id).toArray() : []),
+    [os?.id],
+    []
+  );
 
   useEffect(() => {
     if (os?.id) {
@@ -517,6 +525,9 @@ export default function ModalDetalhesOS({ os, onClose }) {
       const todosNaoEntregues = totalFotosAnexadas === 0 && temNaoEntregue;
 
       if (todosNaoEntregues) {
+        const agoraIso = new Date().toISOString();
+        const obsFinal = obsTecnico.trim() || 'Todos os equipamentos marcados como não entregues pelo cliente.';
+
         await db.ordens_servico.update(os.id, {
           status: 'IMPRODUTIVA',
           status_sincronizacao: 'pendente',
@@ -526,9 +537,18 @@ export default function ModalDetalhesOS({ os, onClose }) {
           fotos_recolhimento: null,
           fotos_por_equipamento: null,
           equipamentos_nao_entregues: naoEntregues,
-          motivo_improdutiva: 'Equipamento não localizado',
-          observacao_tecnico: obsTecnico.trim() || 'Todos os equipamentos marcados como não entregues pelo cliente.',
-          concluido_em: new Date().toISOString(),
+          observacao_tecnico: obsFinal,
+          concluido_em: agoraIso,
+        });
+
+        await db.historico_improdutivas.add({
+          os_id: os.id,
+          data_visita: os.data_agendada || getTodayBR(),
+          motivo: 'Equipamento não localizado',
+          observacao_tecnico: obsFinal,
+          tecnico_id: os.tecnico_id || null,
+          registrado_em: agoraIso,
+          sincronizado: false,
         });
       } else {
         // Salva no Dexie local como CONCLUIDA com status_sincronizacao = 'pendente'
@@ -578,6 +598,8 @@ export default function ModalDetalhesOS({ os, onClose }) {
     try {
       setSalvando(true);
 
+      const agoraIso = new Date().toISOString();
+
       await db.ordens_servico.update(os.id, {
         status: 'IMPRODUTIVA',
         status_sincronizacao: 'pendente',
@@ -587,9 +609,18 @@ export default function ModalDetalhesOS({ os, onClose }) {
         fotos_recolhimento: null,
         fotos_por_equipamento: null,
         equipamentos_nao_entregues: null,
-        motivo_improdutiva: motivoImprodutiva,
         observacao_tecnico: obsTecnico.trim(),
-        concluido_em: new Date().toISOString(),
+        concluido_em: agoraIso,
+      });
+
+      await db.historico_improdutivas.add({
+        os_id: os.id,
+        data_visita: os.data_agendada || getTodayBR(),
+        motivo: motivoImprodutiva,
+        observacao_tecnico: obsTecnico.trim() || null,
+        tecnico_id: os.tecnico_id || null,
+        registrado_em: agoraIso,
+        sincronizado: false,
       });
 
       // Reverte status de equipamentos previstos
@@ -1160,6 +1191,24 @@ export default function ModalDetalhesOS({ os, onClose }) {
             </form>
           )}
 
+          {/* Histórico de Visitas Improdutivas Anteriores (quando O.S. foi reagendada) */}
+          {historicoImprodutivas && historicoImprodutivas.length > 0 && (!os.status || os.status === 'PENDENTE') && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-1.5">
+              <p className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                Histórico de visitas improdutivas ({historicoImprodutivas.length})
+              </p>
+              <div className="space-y-1">
+                {historicoImprodutivas.map((h, i) => (
+                  <div key={h.id || i} className="text-[11px] text-amber-900 bg-white/80 px-2.5 py-1.5 rounded-lg border border-amber-100">
+                    <span className="font-bold">{formatDateBR(h.data_visita)}:</span> {h.motivo}
+                    {h.observacao_tecnico ? ` — ${h.observacao_tecnico}` : ''}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Exibição de Fotos e Resolução para O.S. Concluída ou Improdutiva */}
           {os.status && os.status !== 'PENDENTE' && (
             <div className="space-y-3 pt-2">
@@ -1189,11 +1238,16 @@ export default function ModalDetalhesOS({ os, onClose }) {
                   )}
                 </div>
 
-                {os.motivo_improdutiva && (
-                  <p className="text-xs text-red-800 font-medium">
-                    Motivo: <span className="font-bold">{os.motivo_improdutiva}</span>
-                  </p>
-                )}
+                {os.status === 'IMPRODUTIVA' && historicoImprodutivas.length > 0 && (() => {
+                  const ultimoHist = [...historicoImprodutivas].sort(
+                    (a, b) => new Date(b.registrado_em || b.data_visita) - new Date(a.registrado_em || a.data_visita)
+                  )[0];
+                  return ultimoHist?.motivo ? (
+                    <p className="text-xs text-red-800 font-medium">
+                      Motivo: <span className="font-bold">{ultimoHist.motivo}</span>
+                    </p>
+                  ) : null;
+                })()}
 
                 {os.observacao_tecnico && (
                   <p className="text-xs text-slate-700 font-normal">

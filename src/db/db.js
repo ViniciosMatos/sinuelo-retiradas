@@ -40,3 +40,12 @@ db.version(5).stores({
   fotos_pendentes: '++id, numero_os, status, os_id, equip_id, criado_em'
 });
 
+// v6: adiciona tabela local historico_improdutivas (espelho 1:N offline-first)
+db.version(6).stores({
+  ordens_servico: '++id, &numero_os, data_agendada, turno, horario_marcado, cliente_nome, bairro, status, tecnico_id, status_sincronizacao, ordem_importacao, is_nova',
+  equipamentos: '++id, os_id, mac_esperado, foi_recolhido, foto_url',
+  contatos: '++id, os_id, numero',
+  fotos_pendentes: '++id, numero_os, status, os_id, equip_id, criado_em',
+  historico_improdutivas: '++id, os_id, data_visita, tecnico_id, registrado_em, sincronizado'
+});
+

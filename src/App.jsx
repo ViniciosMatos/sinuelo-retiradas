@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { supabase } from './supabase';
 import HomeTecnico from './pages/HomeTecnico';
@@ -11,6 +11,7 @@ export default function App() {
   const [session, setSession] = useState(null);
   const [userRole, setUserRole] = useState(null); // 'ADMIN' | 'TECNICO' | null
   const [carregando, setCarregando] = useState(true);
+  const userIdAtualRef = useRef(null);
 
   // Passo 1: Busca a role do usuário na tabela 'usuarios'
   const buscarRoleUsuario = async (userSession) => {
@@ -61,6 +62,7 @@ export default function App() {
         if (montado) {
           setSession(sessaoAtual);
           if (sessaoAtual) {
+            userIdAtualRef.current = sessaoAtual.user?.id || null;
             await buscarRoleUsuario(sessaoAtual);
           }
         }
@@ -76,14 +78,29 @@ export default function App() {
     inicializar();
 
     // Ouve alterações no estado de autenticação (login, logout, refresh)
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, novaSessao) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, novaSessao) => {
+      if (!montado) return;
       setSession(novaSessao);
-      if (novaSessao) {
-        setCarregando(true);
-        await buscarRoleUsuario(novaSessao);
-        setCarregando(false);
-      } else {
+
+      if (!novaSessao) {
+        userIdAtualRef.current = null;
         setUserRole(null);
+        setCarregando(false);
+        return;
+      }
+
+      const novoUserId = novaSessao.user?.id || null;
+      const mesmoUsuario = Boolean(novoUserId && novoUserId === userIdAtualRef.current);
+
+      // Evita desmontar/recarregar a tela em TOKEN_REFRESHED ou revalidação ao trocar de aba (Desktop e Mobile)
+      if (event === 'TOKEN_REFRESHED' || mesmoUsuario) {
+        return;
+      }
+
+      userIdAtualRef.current = novoUserId;
+      setCarregando(true);
+      await buscarRoleUsuario(novaSessao);
+      if (montado) {
         setCarregando(false);
       }
     });

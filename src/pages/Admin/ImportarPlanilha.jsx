@@ -122,10 +122,11 @@ export default function ImportarPlanilha() {
 
           setProgresso(`Processando ${linhasNormalizadas.length} linhas da planilha...`);
 
-          let ordensCriadas = 0;
-          let ordensRemarcadas = 0;
-          let ordensExistentes = 0;
-          let  equipamentosInseridos = 0;
+          let equipamentosInseridos = 0;
+          const agendadas = [];
+          const remarcadas = [];
+          const jaConcluidas = [];
+          const naoMarcadas = [];
           const mapaOsIds = new Map();       // numero_os -> uuid
           const osProcessadas = new Set();   // deduplicação intra-lote
 
@@ -138,47 +139,22 @@ export default function ImportarPlanilha() {
             try {
               numeroOs = getVal(linha, ['numero_os', 'num_os', 'numero da os', 'os']);
               if (!numeroOs) {
-                console.warn(`Linha ${i + 1} ignorada: sem numero_os. Chaves:`, Object.keys(linha).join(', '));
+                naoMarcadas.push({
+                  linha: i + 2,
+                  numeroOs: 'Sem nº O.S.',
+                  motivo: 'Coluna NUMERO_OS vazia ou não identificada.',
+                });
                 continue;
               }
 
-              // Deduplicação intra-lote: ignora linhas repetidas do próprio Excel
-              if (osProcessadas.has(numeroOs)) {
-                // Linha duplicada de equipamento — pula direto para processar MACs com id já no mapa
-              } else {
+              // Deduplicação intra-lote: linhas extras de MAC da mesma O.S. na planilha
+              if (!osProcessadas.has(numeroOs)) {
                 osProcessadas.add(numeroOs);
               }
 
               let osId = mapaOsIds.get(numeroOs);
 
               if (!osId) {
-                // --- Campos de agendamento (usados em insert e em update de remarcação) ---
-                const rawData = getVal(linha, ['dia', 'data', 'data_agendada']);
-                let dataFormatada = null;
-                if (rawData) {
-                  const rawBruto = linha['dia'] ?? linha['data'] ?? linha['data_agendada'];
-                  if (rawBruto instanceof Date) {
-                    const y = rawBruto.getFullYear();
-                    const m = String(rawBruto.getMonth() + 1).padStart(2, '0');
-                    const d = String(rawBruto.getDate()).padStart(2, '0');
-                    dataFormatada = `${y}-${m}-${d}`;
-                  } else if (typeof rawBruto === 'number') {
-                    const epoch = new Date(Date.UTC(1899, 11, 30) + rawBruto * 86400000);
-                    const y = epoch.getUTCFullYear();
-                    const m = String(epoch.getUTCMonth() + 1).padStart(2, '0');
-                    const d = String(epoch.getUTCDate()).padStart(2, '0');
-                    dataFormatada = `${y}-${m}-${d}`;
-                  } else if (typeof rawBruto === 'string' && rawBruto.trim()) {
-                    const partes = rawBruto.trim().split(/[\/\-]/);
-                    if (partes.length === 3) {
-                      const [a, b, c] = partes;
-                      dataFormatada = a.length === 4
-                        ? rawBruto.trim()
-                        : `${c}-${b.padStart(2, '0')}-${a.padStart(2, '0')}`;
-                    }
-                  }
-                }
-
                 let horarioFormatado = null;
                 const rawHorario = linha.horario_marcado;
                 if (rawHorario) {
@@ -205,14 +181,19 @@ export default function ImportarPlanilha() {
                   .maybeSingle();
 
                 if (erroBusca) {
-                  console.error(`Erro ao verificar OS ${numeroOs}:`, erroBusca);
+                  naoMarcadas.push({
+                    linha: i + 2,
+                    numeroOs,
+                    motivo: `Erro ao consultar O.S. no banco: ${erroBusca.message}`,
+                  });
+                  continue;
                 }
 
                 if (osExistente?.id) {
                   osId = osExistente.id;
 
-                  if (osExistente.status === 'PENDENTE') {
-                    // Remarcação: atualiza dados de agendamento + alocação do formulário
+                  if (osExistente.status === 'PENDENTE' || osExistente.status === 'IMPRODUTIVA') {
+                    // Remarcação (Pendente ou Improdutiva reagendada para nova data/técnico)
                     const payloadRemarcacao = {
                       data_agendada: dataAgendada,
                       tecnico_id: tecnicoId,
@@ -221,12 +202,18 @@ export default function ImportarPlanilha() {
                       observacao_cliente: linha.observacao_do_cliente || null,
                       ordem_importacao: i + 1,
                     };
-                    // Remove nulos para não sobreescrever campos com null desnecessariamente
                     Object.keys(payloadRemarcacao).forEach((k) => {
                       if (payloadRemarcacao[k] === null || payloadRemarcacao[k] === undefined) {
                         delete payloadRemarcacao[k];
                       }
                     });
+
+                    if (osExistente.status === 'IMPRODUTIVA') {
+                      payloadRemarcacao.status = 'PENDENTE';
+                      payloadRemarcacao.observacao_tecnico = null;
+                      payloadRemarcacao.concluido_em = null;
+                      payloadRemarcacao.requer_verificacao = false;
+                    }
 
                     const { error: erroUpdate } = await supabase
                       .from('ordens_servico')
@@ -234,13 +221,17 @@ export default function ImportarPlanilha() {
                       .eq('id', osId);
 
                     if (erroUpdate) {
-                      console.error(`Erro ao remarcar OS ${numeroOs}:`, erroUpdate);
+                      naoMarcadas.push({
+                        linha: i + 2,
+                        numeroOs,
+                        motivo: `Falha ao remarcar O.S. (${osExistente.status}): ${erroUpdate.message}`,
+                      });
                     } else {
-                      ordensRemarcadas++;
+                      remarcadas.push({ numeroOs, origemStatus: osExistente.status });
                     }
                   } else {
-                    // Já concluída/improdutiva — não toca
-                    ordensExistentes++;
+                    // Já concluída — não toca
+                    jaConcluidas.push(numeroOs);
                   }
                 } else {
                   // OS nova — insert completo
@@ -263,7 +254,6 @@ export default function ImportarPlanilha() {
                     is_nova: importacaoAdicional ? true : null,
                   };
 
-                  // Remove chaves nulas/vazias
                   Object.keys(payloadOS).forEach((key) => {
                     if (payloadOS[key] === null || payloadOS[key] === undefined || payloadOS[key] === '') {
                       delete payloadOS[key];
@@ -279,12 +269,16 @@ export default function ImportarPlanilha() {
                     .single();
 
                   if (insertRes.error) {
-                    console.error(`Erro na OS ${numeroOs}:`, insertRes.error);
+                    naoMarcadas.push({
+                      linha: i + 2,
+                      numeroOs,
+                      motivo: `Erro ao agendar nova O.S.: ${insertRes.error.message}`,
+                    });
                     continue;
                   }
 
                   osId = insertRes.data?.id;
-                  ordensCriadas++;
+                  agendadas.push(numeroOs);
                 }
 
                 if (osId) {
@@ -328,18 +322,26 @@ export default function ImportarPlanilha() {
               }
 
             } catch (linhaErr) {
-              console.error(`Erro ao processar linha ${i + 1} (OS: ${numeroOs || 'desconhecida'}):`, linhaErr);
+              naoMarcadas.push({
+                linha: i + 2,
+                numeroOs: numeroOs || 'Desconhecida',
+                motivo: linhaErr?.message || 'Erro inesperado ao processar linha.',
+              });
             }
           }
 
 
           setResultado({
             sucesso: true,
-            totalOS: ordensCriadas,
-            totalRemarcadas: ordensRemarcadas,
+            agendadas,
+            remarcadas,
+            jaConcluidas,
+            naoMarcadas,
+            totalOS: agendadas.length,
+            totalRemarcadas: remarcadas.length,
             totalEquip: equipamentosInseridos,
-            ignoradas: ordensExistentes,
-            mensagem: `Importação concluída! ${ordensCriadas} nova(s) O.S., ${ordensRemarcadas} remarcada(s), ${equipamentosInseridos} equipamento(s)${ordensExistentes > 0 ? ` (${ordensExistentes} já concluídas, ignoradas).` : '.'}`
+            ignoradas: jaConcluidas.length,
+            mensagem: `Importação concluída: ${agendadas.length} agendada(s), ${remarcadas.length} remarcada(s), ${jaConcluidas.length} já concluída(s) e ${naoMarcadas.length} não marcada(s).`
           });
         } catch (procErr) {
           console.error('Erro no processamento das linhas:', procErr);
@@ -504,30 +506,86 @@ export default function ImportarPlanilha() {
           </div>
         )}
 
-        {/* Mensagem de Sucesso */}
+        {/* Mensagem de Resultado Detalhado */}
         {resultado && (
-          <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-xl space-y-2">
+          <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-xl space-y-3">
             <div className="flex items-center gap-2 text-sm font-bold text-emerald-950">
               <CheckCircle2 className="w-5 h-5 text-action-success flex-shrink-0" />
               <span>{resultado.mensagem}</span>
             </div>
-            <div className="grid grid-cols-4 gap-2 pt-2 border-t border-emerald-200 text-center">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-emerald-200 text-center">
               <div className="bg-white p-2 rounded-lg border border-emerald-100">
-                <p className="text-[10px] font-bold text-slate-500 uppercase">Novas O.S.</p>
+                <p className="text-[10px] font-bold text-slate-500 uppercase">Agendadas</p>
                 <p className="text-base font-black text-emerald-700">{resultado.totalOS}</p>
               </div>
               <div className="bg-white p-2 rounded-lg border border-amber-100">
                 <p className="text-[10px] font-bold text-slate-500 uppercase">Remarcadas</p>
                 <p className="text-base font-black text-amber-600">{resultado.totalRemarcadas ?? 0}</p>
               </div>
-              <div className="bg-white p-2 rounded-lg border border-emerald-100">
-                <p className="text-[10px] font-bold text-slate-500 uppercase">Equipamentos</p>
-                <p className="text-base font-black text-brand">{resultado.totalEquip}</p>
+              <div className="bg-white p-2 rounded-lg border border-blue-100">
+                <p className="text-[10px] font-bold text-slate-500 uppercase">Já Concluídas</p>
+                <p className="text-base font-black text-slate-700">{resultado.ignoradas}</p>
               </div>
-              <div className="bg-white p-2 rounded-lg border border-emerald-100">
-                <p className="text-[10px] font-bold text-slate-500 uppercase">Ignoradas</p>
-                <p className="text-base font-black text-slate-600">{resultado.ignoradas}</p>
+              <div className="bg-white p-2 rounded-lg border border-red-100">
+                <p className="text-[10px] font-bold text-slate-500 uppercase">Não Marcadas</p>
+                <p className="text-base font-black text-red-600">{resultado.naoMarcadas?.length ?? 0}</p>
               </div>
+            </div>
+
+            {/* Detalhamento das O.S. processadas */}
+            <div className="space-y-2 text-xs">
+              {resultado.agendadas?.length > 0 && (
+                <div className="bg-white p-2.5 rounded-lg border border-emerald-200">
+                  <p className="font-bold text-emerald-800 mb-1">
+                    Agendadas ({resultado.agendadas.length}):
+                  </p>
+                  <p className="text-slate-700 font-mono text-[11px] break-words">
+                    {resultado.agendadas.join(', ')}
+                  </p>
+                </div>
+              )}
+
+              {resultado.remarcadas?.length > 0 && (
+                <div className="bg-white p-2.5 rounded-lg border border-amber-200">
+                  <p className="font-bold text-amber-800 mb-1">
+                    Remarcadas ({resultado.remarcadas.length}):
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {resultado.remarcadas.map((r, idx) => (
+                      <span
+                        key={`${r.numeroOs}-${idx}`}
+                        className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 font-mono text-[11px] text-amber-900"
+                      >
+                        {r.numeroOs} ({r.origemStatus === 'IMPRODUTIVA' ? 'era Improdutiva' : 'era Pendente'})
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {resultado.jaConcluidas?.length > 0 && (
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200">
+                  <p className="font-bold text-slate-700 mb-1">
+                    Já estavam concluídas ({resultado.jaConcluidas.length}):
+                  </p>
+                  <p className="text-slate-600 font-mono text-[11px] break-words">
+                    {resultado.jaConcluidas.join(', ')}
+                  </p>
+                </div>
+              )}
+
+              {resultado.naoMarcadas?.length > 0 && (
+                <div className="bg-red-50 p-2.5 rounded-lg border border-red-200 space-y-1 max-h-40 overflow-y-auto">
+                  <p className="font-bold text-red-800">
+                    Não marcadas ({resultado.naoMarcadas.length}):
+                  </p>
+                  {resultado.naoMarcadas.map((item, idx) => (
+                    <div key={idx} className="text-[11px] text-red-900 bg-white px-2 py-1 rounded border border-red-100">
+                      <span className="font-bold">Linha {item.linha} ({item.numeroOs}):</span> {item.motivo}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}

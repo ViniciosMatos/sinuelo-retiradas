@@ -27,6 +27,8 @@ import {
   Ban,
   Eye,
   ZoomIn,
+  History,
+  CalendarPlus,
 } from "lucide-react";
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -38,15 +40,16 @@ const hojeISO = getTodayBR;
 // ─── Modal de Edição ─────────────────────────────────────────────────────────
 
 function ModalEditarOS({ os, tecnicos, onClose, onSaved }) {
+  const isReagendamento = os.status === "IMPRODUTIVA" && !os._reagendadaDeHistorico;
   const [form, setForm] = useState({
     endereco: os.endereco || "",
     bairro: os.bairro || "",
     cidade: os.cidade || "",
     observacao_cliente: os.observacao_cliente || "",
     horario_marcado: os.horario_marcado || "",
-    data_agendada: os.data_agendada || "",
+    data_agendada: isReagendamento ? hojeISO() : (os.data_agendada || ""),
     tecnico_id: os.tecnico_id || "",
-    status: os.status || "PENDENTE",
+    status: isReagendamento ? "PENDENTE" : (os.status || "PENDENTE"),
   });
   const [salvando, setSalvando] = useState(false);
   const [erroModal, setErroModal] = useState("");
@@ -58,18 +61,26 @@ function ModalEditarOS({ os, tecnicos, onClose, onSaved }) {
     setSalvando(true);
     setErroModal("");
     try {
+      const payload = {
+        endereco: form.endereco,
+        bairro: form.bairro,
+        cidade: form.cidade,
+        observacao_cliente: form.observacao_cliente || null,
+        horario_marcado: form.horario_marcado || null,
+        data_agendada: form.data_agendada || null,
+        tecnico_id: form.tecnico_id || null,
+        status: isReagendamento ? "PENDENTE" : form.status,
+      };
+
+      if (isReagendamento) {
+        payload.observacao_tecnico = null;
+        payload.concluido_em = null;
+        payload.requer_verificacao = false;
+      }
+
       const { error } = await supabase
         .from("ordens_servico")
-        .update({
-          endereco: form.endereco,
-          bairro: form.bairro,
-          cidade: form.cidade,
-          observacao_cliente: form.observacao_cliente || null,
-          horario_marcado: form.horario_marcado || null,
-          data_agendada: form.data_agendada || null,
-          tecnico_id: form.tecnico_id || null,
-          status: form.status,
-        })
+        .update(payload)
         .eq("id", os.id);
 
       if (error) throw error;
@@ -98,9 +109,14 @@ function ModalEditarOS({ os, tecnicos, onClose, onSaved }) {
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-slate-50 flex-shrink-0">
           <div className="flex items-center gap-2">
-            <Pencil className="w-4 h-4 text-brand" />
+            {isReagendamento ? (
+              <CalendarPlus className="w-4 h-4 text-amber-600" />
+            ) : (
+              <Pencil className="w-4 h-4 text-brand" />
+            )}
             <h2 className="font-bold text-slate-800 text-sm">
-              Editar O.S. <span className="text-brand">#{os.numero_os}</span>
+              {isReagendamento ? "Reagendar O.S. Improdutiva" : "Editar O.S."}{" "}
+              <span className="text-brand">#{os.numero_os}</span>
             </h2>
           </div>
           <button
@@ -114,6 +130,11 @@ function ModalEditarOS({ os, tecnicos, onClose, onSaved }) {
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {isReagendamento && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-medium">
+              Ao confirmar, a O.S. voltará para <strong>Pendente</strong> na nova data escolhida. A tentativa improdutiva anterior já está preservada no histórico.
+            </div>
+          )}
           {/* Endereço */}
           <div>
             <label className={labelCls}>Endereço</label>
@@ -193,18 +214,20 @@ function ModalEditarOS({ os, tecnicos, onClose, onSaved }) {
           </div>
 
           {/* Status */}
-          <div>
-            <label className={labelCls}>Status</label>
-            <select
-              className={inputCls}
-              value={form.status}
-              onChange={handleChange("status")}
-            >
-              <option value="PENDENTE">Pendente</option>
-              <option value="CONCLUIDA">Concluída</option>
-              <option value="IMPRODUTIVA">Improdutiva</option>
-            </select>
-          </div>
+          {!isReagendamento && (
+            <div>
+              <label className={labelCls}>Status</label>
+              <select
+                className={inputCls}
+                value={form.status}
+                onChange={handleChange("status")}
+              >
+                <option value="PENDENTE">Pendente</option>
+                <option value="CONCLUIDA">Concluída</option>
+                <option value="IMPRODUTIVA">Improdutiva</option>
+              </select>
+            </div>
+          )}
 
           {erroModal && (
             <div className="flex items-center gap-2 p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
@@ -234,7 +257,7 @@ function ModalEditarOS({ os, tecnicos, onClose, onSaved }) {
             ) : (
               <Save className="w-4 h-4" />
             )}
-            Salvar Alterações
+            {isReagendamento ? "Confirmar Reagendamento" : "Salvar Alterações"}
           </button>
         </div>
       </div>
@@ -252,12 +275,24 @@ function CardOSAdmin({ os, tecnicos, onEditar, somenteLeitura }) {
   const temObs = Boolean(obsCliente?.trim());
   const nomeTecnico = tecnicos.find((t) => t.id === os.tecnico_id);
 
+  const isReagendadaHistorico = Boolean(os._reagendadaDeHistorico);
+  const histRegistro = os._reagendadaDeHistorico;
+  const historicoOrdenado = [...(os.historico_improdutivas || [])].sort(
+    (a, b) => new Date(b.registrado_em || b.data_visita) - new Date(a.registrado_em || a.data_visita)
+  );
+
   const isEncerrada = os.status === "CONCLUIDA" || os.status === "IMPRODUTIVA";
   const equipamentos = os.equipamentos || [];
   const equipNormais = equipamentos.filter((e) => e.mac_esperado !== "EXTRA");
   const equipExtras = equipamentos.filter((e) => e.mac_esperado === "EXTRA");
 
   const statusBadge = () => {
+    if (isReagendadaHistorico)
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+          <History className="w-3.5 h-3.5" /> Improdutiva (Reagendada)
+        </span>
+      );
     if (os.status === "CONCLUIDA")
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
@@ -283,7 +318,8 @@ function CardOSAdmin({ os, tecnicos, onEditar, somenteLeitura }) {
     );
   };
 
-  const podeEditar = !somenteLeitura && !isEncerrada;
+  const podeEditar = !isReagendadaHistorico && !somenteLeitura && !isEncerrada;
+  const podeReagendar = !isReagendadaHistorico && os.status === "IMPRODUTIVA";
 
   return (
     <div
@@ -558,8 +594,32 @@ function CardOSAdmin({ os, tecnicos, onEditar, somenteLeitura }) {
               </div>
             )}
 
+            {/* Info de visita improdutiva passada (quando já reagendada para outra data) */}
+            {isReagendadaHistorico && histRegistro && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs font-bold text-amber-900 bg-amber-50 px-3 py-2 rounded-lg border border-amber-200">
+                  <span className="flex items-center gap-1.5">
+                    <History className="w-4 h-4 text-amber-600" />
+                    Visita improdutiva nesta data
+                  </span>
+                  {os.data_agendada && (
+                    <span className="text-[11px] font-bold text-brand bg-white px-2 py-0.5 rounded border border-amber-200">
+                      Reagendada para {formatarData(os.data_agendada)}
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs text-slate-700 bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
+                  <span className="font-bold text-slate-500 uppercase text-[10px] tracking-wider block mb-1">
+                    Motivo na data
+                  </span>
+                  {histRegistro.motivo}
+                  {histRegistro.observacao_tecnico ? ` — ${histRegistro.observacao_tecnico}` : ""}
+                </div>
+              </div>
+            )}
+
             {/* Info de encerramento para IMPRODUTIVA */}
-            {os.status === "IMPRODUTIVA" && (
+            {!isReagendadaHistorico && os.status === "IMPRODUTIVA" && (
               <div className="space-y-3">
                 <div className="flex items-center gap-2 text-xs font-bold text-red-800 bg-red-50 px-3 py-2 rounded-lg border border-red-200">
                   <XCircle className="w-4 h-4" />
@@ -571,12 +631,12 @@ function CardOSAdmin({ os, tecnicos, onEditar, somenteLeitura }) {
                   )}
                 </div>
 
-                {os.motivo_improdutiva && (
+                {historicoOrdenado[0]?.motivo && (
                   <div className="text-xs text-slate-700 bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
                     <span className="font-bold text-slate-500 uppercase text-[10px] tracking-wider block mb-1">
                       Motivo
                     </span>
-                    {os.motivo_improdutiva}
+                    {historicoOrdenado[0].motivo}
                   </div>
                 )}
 
@@ -592,12 +652,46 @@ function CardOSAdmin({ os, tecnicos, onEditar, somenteLeitura }) {
             )}
 
             {/* Status "Não Encerrada" em dias passados */}
-            {somenteLeitura && !isEncerrada && (
+            {!isReagendadaHistorico && somenteLeitura && !isEncerrada && (
               <div className="flex items-center gap-2 text-xs font-bold text-amber-800 bg-amber-50 px-3 py-2 rounded-lg border border-amber-200">
                 <Ban className="w-4 h-4" />
                 <span>
                   Esta O.S. não foi encerrada pelo técnico na data agendada.
                 </span>
+              </div>
+            )}
+
+            {/* Histórico Completo de Visitas Improdutivas (1:N) */}
+            {historicoOrdenado.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                <span className="font-bold text-[10px] text-amber-800 uppercase tracking-wider flex items-center gap-1">
+                  <History className="w-3 h-3" />
+                  Histórico de Improdutivas ({historicoOrdenado.length})
+                </span>
+                <div className="space-y-1.5">
+                  {historicoOrdenado.map((h) => {
+                    const tecHist = tecnicos.find((t) => t.id === h.tecnico_id);
+                    return (
+                      <div
+                        key={h.id}
+                        className="text-xs bg-amber-50/70 border border-amber-200 rounded-lg px-3 py-2 text-slate-700"
+                      >
+                        <div className="flex items-center justify-between gap-2 font-bold text-amber-950">
+                          <span>{formatarData(h.data_visita)}</span>
+                          {tecHist && (
+                            <span className="text-[10px] font-semibold text-slate-600">
+                              {tecHist.nome || tecHist.email}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 font-semibold text-red-800">{h.motivo}</p>
+                        {h.observacao_tecnico && (
+                          <p className="text-[11px] text-slate-600 mt-0.5">{h.observacao_tecnico}</p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
@@ -606,7 +700,7 @@ function CardOSAdmin({ os, tecnicos, onEditar, somenteLeitura }) {
         {/* Rodapé único sempre embaixo no card */}
         <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
           {/* Botão Ver Detalhes / Recolher embaixo à esquerda */}
-          {(isEncerrada || somenteLeitura) && (
+          {(isEncerrada || somenteLeitura || isReagendadaHistorico || historicoOrdenado.length > 0) && (
             <button
               type="button"
               onClick={() => setExpandido(!expandido)}
@@ -617,6 +711,18 @@ function CardOSAdmin({ os, tecnicos, onEditar, somenteLeitura }) {
               <ChevronDown
                 className={`w-3.5 h-3.5 text-slate-500 transition-transform duration-200 ${expandido ? "rotate-180" : ""}`}
               />
+            </button>
+          )}
+
+          {/* Botão Reagendar (para O.S. IMPRODUTIVA) */}
+          {podeReagendar && (
+            <button
+              type="button"
+              onClick={() => onEditar(os)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 active:scale-95 transition-all shadow-sm ml-auto cursor-pointer"
+            >
+              <CalendarPlus className="w-3.5 h-3.5" />
+              Reagendar O.S.
             </button>
           )}
 
@@ -669,13 +775,13 @@ export default function AdminAgenda() {
     fetchTecnicos();
   }, []);
 
-  // Busca ordens filtradas (com equipamentos para expansão de detalhes)
+  // Busca ordens filtradas (com equipamentos e histórico de improdutivas)
   const fetchOrdens = useCallback(async () => {
     setCarregando(true);
     try {
       let query = supabase
         .from("ordens_servico")
-        .select("*, equipamentos(*)")
+        .select("*, equipamentos(*), historico_improdutivas(*)")
         .eq("data_agendada", dataAtual)
         .order("ordem_importacao", { ascending: true });
 
@@ -683,8 +789,46 @@ export default function AdminAgenda() {
         query = query.eq("tecnico_id", tecnicoFiltro);
       }
 
-      const { data, error } = await query;
-      if (!error && data) setOrdens(data);
+      let histQuery = supabase
+        .from("historico_improdutivas")
+        .select("*, ordens_servico(*, equipamentos(*), historico_improdutivas(*))")
+        .eq("data_visita", dataAtual);
+
+      if (tecnicoFiltro) {
+        histQuery = histQuery.eq("tecnico_id", tecnicoFiltro);
+      }
+
+      const [{ data, error }, { data: histData, error: histError }] = await Promise.all([
+        query,
+        histQuery,
+      ]);
+
+      if (error) {
+        console.error("Erro ao buscar ordens:", error);
+      }
+
+      const mapa = new Map();
+      for (const os of data || []) {
+        mapa.set(os.id, os);
+      }
+
+      if (!histError && histData) {
+        for (const h of histData) {
+          const osPai = h.ordens_servico;
+          if (!osPai) continue;
+          if (!mapa.has(osPai.id)) {
+            mapa.set(osPai.id, {
+              ...osPai,
+              _reagendadaDeHistorico: h,
+            });
+          }
+        }
+      }
+
+      const listaMesclada = Array.from(mapa.values()).sort(
+        (a, b) => (a.ordem_importacao || 999999) - (b.ordem_importacao || 999999)
+      );
+      setOrdens(listaMesclada);
     } catch (e) {
       console.error("Erro ao buscar ordens:", e);
     } finally {
@@ -702,10 +846,14 @@ export default function AdminAgenda() {
   // Contadores rápidos
   const total = ordens.length;
   const pendentes = ordens.filter(
-    (o) => !o.status || o.status === "PENDENTE",
+    (o) => !o._reagendadaDeHistorico && (!o.status || o.status === "PENDENTE"),
   ).length;
-  const concluidas = ordens.filter((o) => o.status === "CONCLUIDA").length;
-  const improdutivas = ordens.filter((o) => o.status === "IMPRODUTIVA").length;
+  const concluidas = ordens.filter(
+    (o) => !o._reagendadaDeHistorico && o.status === "CONCLUIDA",
+  ).length;
+  const improdutivas = ordens.filter(
+    (o) => o._reagendadaDeHistorico || o.status === "IMPRODUTIVA",
+  ).length;
 
   return (
     <div className="space-y-5">

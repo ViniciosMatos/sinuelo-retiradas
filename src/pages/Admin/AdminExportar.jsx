@@ -57,8 +57,14 @@ function buildRows(osList) {
       (eq) => eq.mac_esperado !== 'EXTRA' && !eq.is_extra
     );
 
+    const ultimoHist = os.status === 'IMPRODUTIVA' && Array.isArray(os.historico_improdutivas) && os.historico_improdutivas.length > 0
+      ? [...os.historico_improdutivas].sort(
+          (a, b) => new Date(b.registrado_em || b.data_visita) - new Date(a.registrado_em || a.data_visita)
+        )[0]
+      : null;
+
     const obsRetirada = os.status === 'IMPRODUTIVA'
-      ? [os.motivo_improdutiva, os.observacao_tecnico].filter(Boolean).join(' - ')
+      ? [ultimoHist?.motivo, ultimoHist?.observacao_tecnico || os.observacao_tecnico].filter(Boolean).join(' - ')
       : (os.observacao_tecnico ?? '');
 
     const formatStatusRetirada = (foiRecolhido) => {
@@ -181,7 +187,7 @@ export default function AdminExportar() {
       try {
         let query = supabase
           .from('ordens_servico')
-          .select('*, equipamentos(*), tecnico:tecnico_id(nome)')
+          .select('*, equipamentos(*), historico_improdutivas(*), tecnico:tecnico_id(nome)')
           .gte('data_agendada', dataInicio)
           .lte('data_agendada', dataFim)
           .order('data_agendada', { ascending: true })
@@ -201,12 +207,16 @@ export default function AdminExportar() {
           .between(dataInicio, dataFim, true, true)
           .toArray();
 
-        const todosEquipamentos = await db.equipamentos.toArray();
+        const [todosEquipamentos, todoHistorico] = await Promise.all([
+          db.equipamentos.toArray(),
+          db.historico_improdutivas.toArray(),
+        ]);
         lista = ordensLocais
           .filter((o) => !tecnicoFiltro || o.tecnico_id === tecnicoFiltro)
           .map((o) => ({
             ...o,
             equipamentos: todosEquipamentos.filter((e) => e.os_id === o.id),
+            historico_improdutivas: todoHistorico.filter((h) => h.os_id === o.id),
           }));
       }
 
